@@ -9,6 +9,7 @@ import hashlib
 import requests
 import threading
 
+from base64 import urlsafe_b64encode
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime
@@ -21,7 +22,6 @@ from waitress import serve
 from telegram import Update
 from telegram import InlineKeyboardButton as B
 from telegram import InlineKeyboardMarkup as K
-
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -355,8 +355,7 @@ class Moodle:
 
         return [
             c for c in data
-            if c.get("visible", 1)
-            and c.get("id")
+            if c.get("visible", 1) and c.get("id")
         ]
 
     def content(self, course_id):
@@ -392,7 +391,6 @@ class Moodle:
             raise MoodleError("تعذر جلب الواجبات.")
 
         allowed = {c["id"] for c in courses}
-
         results = []
 
         for course in data["courses"]:
@@ -499,7 +497,7 @@ class Moodle:
 
 
 # ==========================================
-# WEB PAGE
+# WEB LINK PAGE
 # ==========================================
 
 HTML_PAGE = """
@@ -658,7 +656,8 @@ required
 <p>
 <small>
 🔒 يتم تخزين مفتاح الربط بصورة مشفرة.
-يمكنك إلغاء الربط في أي وقت.
+يُستخدم للوصول إلى بياناتك الدراسية وإرسال التذكيرات.
+يمكنك فك الربط وإلغاء المفتاح من Moodle في أي وقت.
 </small>
 </p>
 
@@ -790,7 +789,7 @@ def format_date(timestamp):
             "PM", "م"
         )
 
-    except (ValueError, TypeError, OSError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return "غير محدد"
 
 
@@ -820,6 +819,8 @@ def safe_url(url):
     return (
         parsed.scheme == "https"
         and parsed.hostname == urlsplit(MOODLE).hostname
+        and not parsed.username
+        and not parsed.password
     )
 
 
@@ -1020,16 +1021,17 @@ async def start(
     tg_id = update.effective_user.id
 
     try:
-        user = await asyncio.to_thread(
-            get_user, tg_id
-        )
+        async with user_lock(tg_id):
+            user = await asyncio.to_thread(
+                get_user, tg_id
+            )
 
-        text, keyboard = main_menu(user)
+            text, keyboard = main_menu(user)
 
-        await update.message.reply_text(
-            text,
-            reply_markup=keyboard
-        )
+            await update.message.reply_text(
+                text,
+                reply_markup=keyboard
+            )
 
     except Exception:
         await update.message.reply_text(
@@ -1057,7 +1059,10 @@ async def button_handler(
 ):
     query = update.callback_query
 
-    if update.effective_chat.type != "private":
+    if (
+        not update.effective_chat
+        or update.effective_chat.type != "private"
+    ):
         await query.answer(
             "استخدم البوت في محادثة خاصة.",
             show_alert=True
@@ -1379,6 +1384,9 @@ async def dispatch(query, context, tg_id):
 
         for section in sections:
             if not section.get("uservisible", True):
+                continue
+
+            if not section.get("visible", 1):
                 continue
 
             for module in section.get("modules", []):
@@ -1799,7 +1807,7 @@ async def check_reminders(
 
 
 # ==========================================
-# RUN WEB SERVER
+# WEB SERVER
 # ==========================================
 
 def run_web():
@@ -1831,7 +1839,15 @@ def main():
             "FERNET_KEY is missing from environment variables"
         )
 
-    crypto = Fernet(FERNET_KEY.encode())
+    # Compatible with Render generated secret
+
+    encryption_key = urlsafe_b64encode(
+        hashlib.sha256(
+            FERNET_KEY.encode("utf-8")
+        ).digest()
+    )
+
+    crypto = Fernet(encryption_key)
 
     if PUBLIC_URL:
         parsed = urlsplit(PUBLIC_URL)
@@ -1893,10 +1909,10 @@ def main():
         first=30
     )
 
-    print("================================")
-    print("Azhar Plus 2.0 is running!")
-    print("Developed by Ali Shubeir")
-    print("================================")
+    print("================================", flush=True)
+    print("Azhar Plus 2.0 is running!", flush=True)
+    print("Developed by Ali Shubeir", flush=True)
+    print("================================", flush=True)
 
     application.run_polling(
         drop_pending_updates=True,
