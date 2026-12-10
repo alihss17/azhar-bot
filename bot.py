@@ -1,4 +1,4 @@
-import os, logging, requests, threading, re
+import os, logging, requests, threading, re, html
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
@@ -32,6 +32,85 @@ def home_text(user_data):
         return f"🎓 *أهلاً وسهلاً بك، {name}*\n\nاختر من القائمة 👇"
     else:
         return "🎓 *Azhar Plus*\n\nلسا ما ربطت حسابك 👇"
+
+def make_session(cookie_str):
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0"})
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k,v = part.split("=",1)
+            s.cookies.set(k.strip(), v.strip())
+    return s
+
+def clean_text(t):
+    t = html.unescape(t)
+    t = re.sub(r'<[^>]+>', '', t)
+    t = t.replace("&nbsp;", " ").strip()
+    t = re.sub(r'\s+', ' ', t)
+    return t
+
+def get_courses(cookie_str):
+    s = make_session(cookie_str)
+    try:
+        r = s.get(MOODLE + "/my/", timeout=20)
+        # كل المواد بيكون رابطها course/view.php?id=XXX
+        found = {}
+        for m in re.finditer(r'href="([^"]*course/view\.php\?id=(\d+)[^"]*)"[^>]*>(.*?)</a>', r.text, re.DOTALL):
+            cid = m.group(2)
+            name = clean_text(m.group(3))
+            # فلتر - تجاهل روابط مش مواد
+            if len(name) < 3: continue
+            if name in ["My courses", "موادي", "Dashboard", "Home"]: continue
+            if cid not in found:
+                found[cid] = name
+        # لو ما لقينا من my/ جرب course/index.php
+        if not found:
+            r2 = s.get(MOODLE + "/course/index.php", timeout=20)
+            for m in re.finditer(r'href="([^"]*course/view\.php\?id=(\d+)[^"]*)"[^>]*>(.*?)</a>', r2.text, re.DOTALL):
+                cid = m.group(2)
+                name = clean_text(m.group(3))
+                if len(name) < 3: continue
+                if cid not in found:
+                    found[cid] = name
+        courses = [{"id": k, "name": v} for k,v in found.items()]
+        return courses, ""
+    except Exception as e:
+        return [], str(e)
+
+def get_assignments(cookie_str, courses):
+    s = make_session(cookie_str)
+    all_assigns = []
+    try:
+        for c in courses:
+            try:
+                r = s.get(f"{MOODLE}/mod/assign/index.php?id={c['id']}", timeout=20)
+                # كل واجب بيكون بسطر بالجدول - رابط mod/assign/view.php
+                for m in re.finditer(r'href="[^"]*mod/assign/view\.php\?id=(\d+)[^"]*"[^>]*>(.*?)</a>', r.text, re.DOTALL):
+                    aname = clean_text(m.group(2))
+                    if len(aname) < 3: continue
+                    # حاول جيب تاريخ التسليم من نفس السطر
+                    # بندور على تاريخ قريب من الاسم بالصفحة
+                    all_assigns.append({"course": c['name'], "name": aname, "course_id": c['id'], "cmid": m.group(1)})
+                # لو فش واجبات بصفحة index، جرب صفحة المادة نفسها
+                if not any(a['course_id']==c['id'] for a in all_assigns):
+                    rc = s.get(f"{MOODLE}/course/view.php?id={c['id']}", timeout=20)
+                    for m in re.finditer(r'href="[^"]*mod/assign/view\.php\?id=(\d+)[^"]*"[^>]*>.*?<span[^>]*class="instancename"[^>]*>(.*?)</span>', rc.text, re.DOTALL):
+                        aname = clean_text(m.group(2))
+                        if len(aname) < 3: continue
+                        if not any(a['cmid']==m.group(1) for a in all_assigns):
+                            all_assigns.append({"course": c['name'], "name": aname, "course_id": c['id'], "cmid": m.group(1)})
+            except:
+                continue
+        # شيل التكرار
+        seen = set(); uniq=[]
+        for a in all_assigns:
+            key = a['cmid']
+            if key not in seen:
+                seen.add(key); uniq.append(a)
+        return uniq, ""
+    except Exception as e:
+        return [], str(e)
 
 def try_web_login(username, password):
     s = requests.Session()
@@ -114,13 +193,47 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=menu_for(context.user_data), parse_mode="Markdown"
         )
     elif data == "cancel_unlink":
-        # ارجع للقائمة الرئيسية مباشرة
         await query.edit_message_text(
             home_text(context.user_data),
             reply_markup=menu_for(context.user_data), parse_mode="Markdown"
         )
-    elif data in ["courses", "assignments"]:
-        await query.edit_message_text("⏳ جاري جلب... (رح نكملها بعد ما الربط يزبط)", reply_markup=back_menu(), parse_mode="Markdown")
+    elif data == "courses":
+        await query.edit_message_text("⏳ جاري جلب موادك...", reply_markup=back_menu(), parse_mode="Markdown")
+        cookie = context.user_data.get("moodle_session")
+        courses, err = get_courses(cookie)
+        if not courses:
+            await query.edit_message_text(f"❌ ما لقيت مواد.\nالسبب: {err}\n\nجرب فك الربط واربط من جديد.", reply_markup=back_menu(), parse_mode="Markdown")
+            return
+        # خزن المواد عشان واجباتي تستخدمها
+        context.user_data["courses_cache"] = courses
+        text = f"📚 *موادي* ({len(courses)})\n\n"
+        for i, c in enumerate(courses, 1):
+            # اهرب من علامات ماركداون
+            safe = c['name'].replace("*","").replace("_","").replace("[","").replace("]","")
+            text += f"{i}. {safe}\n"
+        # لو الرسالة طويلة، قصها
+        if len(text) > 4000:
+            text = text[:4000] + "\n..."
+        await query.edit_message_text(text, reply_markup=back_menu(), parse_mode="Markdown")
+    elif data == "assignments":
+        await query.edit_message_text("⏳ جاري جلب واجباتك من كل المواد...", reply_markup=back_menu(), parse_mode="Markdown")
+        cookie = context.user_data.get("moodle_session")
+        courses = context.user_data.get("courses_cache")
+        if not courses:
+            courses, _ = get_courses(cookie)
+            context.user_data["courses_cache"] = courses
+        assigns, err = get_assignments(cookie, courses)
+        if not assigns:
+            await query.edit_message_text("📝 *واجباتي*\n\n✅ ما عليك واجبات حالياً، أو ما لقيت واجبات بموادك.", reply_markup=back_menu(), parse_mode="Markdown")
+            return
+        text = f"📝 *واجباتي* ({len(assigns)})\n\n"
+        for a in assigns:
+            safe_c = a['course'].replace("*","").replace("_","")[:30]
+            safe_n = a['name'].replace("*","").replace("_","")[:60]
+            text += f"• {safe_n}\n  📚 {safe_c}\n\n"
+        if len(text) > 4000:
+            text = text[:4000] + "\n..."
+        await query.edit_message_text(text, reply_markup=back_menu(), parse_mode="Markdown")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip(); step = context.user_data.get("step")
