@@ -36,23 +36,20 @@ def try_web_login(username, password):
         r2 = s.post(MOODLE + "/login/index.php", data={"username": username, "password": password, "logintoken": logintoken}, timeout=15, allow_redirects=True)
         if "MoodleSession" in s.cookies.get_dict() and "login" not in r2.url:
             fullname = ""
-            for url in [MOODLE + "/my/", MOODLE + "/user/profile.php"]:
-                try:
-                    rp = s.get(url, timeout=15)
-                    mm = re.search(r'class="usertext[^>]*>([^<]+)</', rp.text)
-                    if mm and len(mm.group(1).strip()) > 2:
-                        fullname = mm.group(1).strip()
-                        break
-                    mm2 = re.search(r'<h1[^>]*>([^<]+)</h1>', rp.text)
-                    if mm2 and "Dashboard" not in mm2.group(1) and "لوحة" not in mm2.group(1):
-                        fullname = mm2.group(1).strip()
-                        break
-                    mm3 = re.search(r'<h2[^>]*>([^<]+)</h2>', rp.text)
-                    if mm3 and len(mm3.group(1).strip()) > 2 and "My" not in mm3.group(1):
-                        fullname = mm3.group(1).strip()
-                        break
-                except:
-                    continue
+            try:
+                rp = s.get(MOODLE + "/user/profile.php", timeout=15)
+                m1 = re.search(r'<div class="page-header-headings">.*?<h1[^>]*>([^<]+)</h1>', rp.text, re.DOTALL)
+                if m1:
+                    fullname = m1.group(1).strip()
+                if not fullname:
+                    m2 = re.search(r'class="usertext[^>]*>([^<]+)</', rp.text)
+                    if m2:
+                        fullname = m2.group(1).strip()
+                bad_words = ["Blocks", "Dashboard", "لوحة", "My courses", "موادي", "Profile", "الملف", "My home"]
+                if fullname in bad_words or len(fullname) < 3:
+                    fullname = ""
+            except:
+                pass
             if not fullname:
                 fullname = username
             cookie_str = "; ".join([f"{k}={v}" for k,v in s.cookies.get_dict().items()])
@@ -86,7 +83,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("✅ انت رابط أصلاً.", reply_markup=menu_for(context.user_data), parse_mode="Markdown"); return
         context.user_data["step"] = "wait_username"; context.user_data.pop("username", None)
         context.user_data["prompt_id"] = query.message.message_id
-        await query.edit_message_text("🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك\nمثال: `202100123`", reply_markup=cancel_menu(), parse_mode="Markdown")
+        await query.edit_message_text("🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", reply_markup=cancel_menu(), parse_mode="Markdown")
     elif data == "retry_password":
         context.user_data["step"] = "wait_password"
         await query.edit_message_text(f"🔄 حاول تاني\nالرقم: `{context.user_data.get('username')}`\n\nابعت كلمة السر تاني.", reply_markup=cancel_menu(), parse_mode="Markdown")
@@ -149,7 +146,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if prompt_id:
                 try: await context.bot.edit_message_text(chat_id=chat_id, message_id=prompt_id, text=f"❌ *ما زبط*\n\nالرقم: `{username}`\nالسبب: `{error_msg}`\n\nشو بدك تعمل؟", reply_markup=retry_menu(), parse_mode="Markdown"); return
                 except: pass
-            msg = await update.message.reply_text(f"❌ ما زبط\nالسبب: `{error_msg}`", reply_markup=retry_menu(), parse_mode="Markdown")
+            msg = await update.message.reply_text(f"❌ ما زبط\nالسبب: `{error_msg}`", reply_markup=reply_menu(), parse_mode="Markdown")
             context.user_data["prompt_id"] = msg.message_id
         return
 
