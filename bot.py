@@ -8,7 +8,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Cal
 
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.environ.get("TOKEN")
-MOODLE = "http://moodle.alazhar.edu.ps"
+MOODLE = "https://moodle.alazhar.edu.ps"
 
 app_web = Flask(__name__)
 
@@ -78,12 +78,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     step = context.user_data.get("step")
-
-    # لو مش بيربط، تجاهل
     if not step:
         return
 
-    # الخطوة 1: الرقم الجامعي
     if step == "wait_username":
         context.user_data["username"] = text
         context.user_data["step"] = "wait_password"
@@ -97,21 +94,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # الخطوة 2: كلمة السر - أهم جزء
     if step == "wait_password":
         username = context.user_data.get("username")
         password = text
-
-        # 1. احذف رسالة كلمة السر فوراً من الشات
         try:
             await update.message.delete()
         except:
             pass
-
-        # 2. ابعت رسالة انتظار
         wait_msg = await update.message.reply_text("⏳ جاري الربط...")
-
-        # 3. جيب التوكن من المودل
         token = None
         fullname = ""
         try:
@@ -123,7 +113,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             data = r.json()
             token = data.get("token")
             if token:
-                # جيب اسم المستخدم
                 r2 = requests.get(
                     MOODLE + "/webservice/rest/server.php",
                     params={"wstoken": token, "wsfunction": "core_webservice_get_site_info", "moodlewsrestformat": "json"},
@@ -133,19 +122,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             token = None
 
-        # 4. امسح كلمة السر والرقم من الذاكرة فوراً - ما بتنحفظ
         password = None
         context.user_data.pop("username", None)
         context.user_data.pop("step", None)
-
-        # 5. احذف رسالة الانتظار
         try:
             await wait_msg.delete()
         except:
             pass
 
         if token:
-            # خزن التوكن بس
             context.user_data["moodle_token"] = token
             await update.message.reply_text(
                 f"✅ *تم الربط بنجاح*\n\nأهلاً {fullname}\n\n"
