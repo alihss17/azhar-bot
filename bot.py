@@ -35,15 +35,30 @@ def try_web_login(username, password):
         logintoken = m.group(1) if m else ""
         r2 = s.post(MOODLE + "/login/index.php", data={"username": username, "password": password, "logintoken": logintoken}, timeout=15, allow_redirects=True)
         if "MoodleSession" in s.cookies.get_dict() and "login" not in r2.url:
-            r3 = s.get(MOODLE + "/my/", timeout=15)
-            name_m = re.search(r'<span class="usertext[^>]*>([^<]+)</span>', r3.text)
-            fullname = name_m.group(1).strip() if name_m else "طالب"
+            fullname = ""
+            for url in [MOODLE + "/my/", MOODLE + "/user/profile.php"]:
+                try:
+                    rp = s.get(url, timeout=15)
+                    mm = re.search(r'class="usertext[^>]*>([^<]+)</', rp.text)
+                    if mm and len(mm.group(1).strip()) > 2:
+                        fullname = mm.group(1).strip()
+                        break
+                    mm2 = re.search(r'<h1[^>]*>([^<]+)</h1>', rp.text)
+                    if mm2 and "Dashboard" not in mm2.group(1) and "لوحة" not in mm2.group(1):
+                        fullname = mm2.group(1).strip()
+                        break
+                    mm3 = re.search(r'<h2[^>]*>([^<]+)</h2>', rp.text)
+                    if mm3 and len(mm3.group(1).strip()) > 2 and "My" not in mm3.group(1):
+                        fullname = mm3.group(1).strip()
+                        break
+                except:
+                    continue
+            if not fullname:
+                fullname = username
             cookie_str = "; ".join([f"{k}={v}" for k,v in s.cookies.get_dict().items()])
             return cookie_str, fullname, ""
         else:
-            if "Invalid login" in r2.text or "غير صحيحة" in r2.text or "Invalid username" in r2.text:
-                return None, "", "invalidlogin - الرقم أو كلمة السر غلط"
-            return None, "", "login_failed - المودل ما قبل الدخول"
+            return None, "", "invalidlogin - الرقم أو كلمة السر غلط"
     except Exception as e:
         return None, "", str(e)
 
@@ -54,7 +69,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query; await query.answer(); data = query.data
-    # منع أي زر وانت بنص الربط
     step = context.user_data.get("step")
     if step in ["wait_username", "wait_password"] and data not in ["cancel_link", "home", "retry_password", "link"]:
         await query.answer("خلص الربط أول، أو اضغط إلغاء ❌", show_alert=True)
@@ -78,8 +92,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"🔄 حاول تاني\nالرقم: `{context.user_data.get('username')}`\n\nابعت كلمة السر تاني.", reply_markup=cancel_menu(), parse_mode="Markdown")
         context.user_data["prompt_id"] = query.message.message_id
     elif data == "unlink":
+        confirm_menu = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ نعم، فك الربط", callback_data="confirm_unlink")],
+            [InlineKeyboardButton("❌ لا، إلغاء", callback_data="cancel_unlink")],
+        ])
+        await query.edit_message_text(
+            "⚠️ *تأكيد فك الربط*\n\nهل أنت متأكد أنك تريد فك ربط حسابك؟\n\nبعد الفك، رح تحتاج تربط من جديد عشان تشوف موادك وواجباتك.",
+            reply_markup=confirm_menu, parse_mode="Markdown"
+        )
+    elif data == "confirm_unlink":
         context.user_data.clear()
-        await query.edit_message_text("✅ تم فك الربط.", reply_markup=menu_for(context.user_data), parse_mode="Markdown")
+        await query.edit_message_text(
+            "✅ *تم فك الربط بنجاح*\n\nتم حذف جلسة الربط.\nفيك تربط حسابك من جديد بأي وقت.",
+            reply_markup=menu_for(context.user_data), parse_mode="Markdown"
+        )
+    elif data == "cancel_unlink":
+        await query.edit_message_text(
+            "✅ تم إلغاء فك الربط، حسابك ضل مربوط.",
+            reply_markup=menu_for(context.user_data), parse_mode="Markdown"
+        )
     elif data in ["courses", "assignments"]:
         await query.edit_message_text("⏳ جاري جلب... (رح نكملها بعد ما الربط يزبط)", reply_markup=back_menu(), parse_mode="Markdown")
 
