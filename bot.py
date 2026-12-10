@@ -26,6 +26,13 @@ def cancel_menu():
 def retry_menu():
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 حاول تاني بنفس الرقم", callback_data="retry_password")],[InlineKeyboardButton("✏️ غيّر الرقم الجامعي", callback_data="link")],[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="home")]])
 
+def home_text(user_data):
+    if user_data.get("moodle_session"):
+        name = user_data.get("fullname", "طالب")
+        return f"🎓 *أهلاً وسهلاً بك، {name}*\n\nاختر من القائمة 👇"
+    else:
+        return "🎓 *Azhar Plus*\n\nلسا ما ربطت حسابك 👇"
+
 def try_web_login(username, password):
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -61,7 +68,10 @@ def try_web_login(username, password):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("step", None); context.user_data.pop("username", None); context.user_data.pop("prompt_id", None)
-    text = "🎓 *أهلاً وسهلاً بك*\n\nحسابك مربوط ✅" if context.user_data.get("moodle_session") else "🎓 *أهلاً فيك بـ Azhar Plus*\n\nبوتك لمتابعة مودل جامعة الأزهر - غزة\n\n🔒 كلمة السر ما بتنحفظ، بتنحذف أول ما توصل.\n👨‍💻 صنع بواسطة *علي شبير*"
+    if context.user_data.get("moodle_session"):
+        text = home_text(context.user_data)
+    else:
+        text = "🎓 *أهلاً فيك بـ Azhar Plus*\n\nبوتك لمتابعة مودل جامعة الأزهر - غزة\n\n🔒 كلمة السر ما بتنحفظ، بتنحذف أول ما توصل.\n👨‍💻 صنع بواسطة *علي شبير*"
     await update.message.reply_text(text, reply_markup=menu_for(context.user_data), parse_mode="Markdown")
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -72,12 +82,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "home":
         context.user_data.pop("step", None); context.user_data.pop("username", None); context.user_data.pop("prompt_id", None)
-        await query.edit_message_text("🎓 *Azhar Plus*\nاختر من القائمة 👇", reply_markup=menu_for(context.user_data), parse_mode="Markdown")
+        await query.edit_message_text(home_text(context.user_data), reply_markup=menu_for(context.user_data), parse_mode="Markdown")
     elif data == "how":
         await query.edit_message_text("❓ *كيف تربط؟*\n1️⃣ اضغط ربط حسابي\n2️⃣ ابعت الرقم الجامعي\n3️⃣ ابعت كلمة السر\n\n🔒 كلمة السر بتنحذف فوراً.", reply_markup=back_menu(), parse_mode="Markdown")
     elif data == "cancel_link":
         context.user_data.pop("step", None); context.user_data.pop("username", None); context.user_data.pop("prompt_id", None)
-        await query.edit_message_text("❌ تم إلغاء الربط.", reply_markup=menu_for(context.user_data), parse_mode="Markdown")
+        await query.edit_message_text(home_text(context.user_data), reply_markup=menu_for(context.user_data), parse_mode="Markdown")
     elif data == "link":
         if context.user_data.get("moodle_session"):
             await query.edit_message_text("✅ انت رابط أصلاً.", reply_markup=menu_for(context.user_data), parse_mode="Markdown"); return
@@ -104,8 +114,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=menu_for(context.user_data), parse_mode="Markdown"
         )
     elif data == "cancel_unlink":
+        # ارجع للقائمة الرئيسية مباشرة
         await query.edit_message_text(
-            "✅ تم إلغاء فك الربط، حسابك ضل مربوط.",
+            home_text(context.user_data),
             reply_markup=menu_for(context.user_data), parse_mode="Markdown"
         )
     elif data in ["courses", "assignments"]:
@@ -135,7 +146,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cookie_str, fullname, error_msg = try_web_login(username, password)
         password = None; context.user_data.pop("step", None)
         if cookie_str:
-            context.user_data.pop("username", None); context.user_data["moodle_session"] = cookie_str; context.user_data.pop("prompt_id", None)
+            context.user_data.pop("username", None); context.user_data["moodle_session"] = cookie_str; context.user_data["fullname"] = fullname; context.user_data.pop("prompt_id", None)
             success_text = f"🎓 *أهلاً وسهلاً بك، {fullname}*\n\nتم ربط حسابك في منصة مودل بنجاح ✅\n\n━━━━━━━━━━━━\n\n🔒 *تنبيه أمان:*\nتم حذف كلمة السر الخاصة بك بشكل نهائي، ولم يتم تخزينها لدينا.\n\nما تم حفظه هو جلسة الربط فقط، ويمكنك تغيير كلمة السر في أي وقت دون أن يتأثر الربط."
             if prompt_id:
                 try: await context.bot.edit_message_text(chat_id=chat_id, message_id=prompt_id, text=success_text, reply_markup=menu_for(context.user_data), parse_mode="Markdown"); return
@@ -146,7 +157,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if prompt_id:
                 try: await context.bot.edit_message_text(chat_id=chat_id, message_id=prompt_id, text=f"❌ *ما زبط*\n\nالرقم: `{username}`\nالسبب: `{error_msg}`\n\nشو بدك تعمل؟", reply_markup=retry_menu(), parse_mode="Markdown"); return
                 except: pass
-            msg = await update.message.reply_text(f"❌ ما زبط\nالسبب: `{error_msg}`", reply_markup=reply_menu(), parse_mode="Markdown")
+            msg = await update.message.reply_text(f"❌ ما زبط\nالسبب: `{error_msg}`", reply_markup=retry_menu(), parse_mode="Markdown")
             context.user_data["prompt_id"] = msg.message_id
         return
 
