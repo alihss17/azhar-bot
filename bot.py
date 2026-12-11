@@ -144,9 +144,9 @@ class Moodle:
         return cookie_str, uid, fullname
     def _check_session(self, html_text):
         if 'name="username"' in html_text and 'name="password"' in html_text and 'logintoken' in html_text:
-            raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+            raise SessionExpiredError("انتهت الجلسة.")
         if "You are not logged in" in html_text and 'name="username"' in html_text:
-            raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+            raise SessionExpiredError("انتهت الجلسة.")
     def get_sesskey(self):
         if self._sesskey and time.time() - self._sesskey_time < 600:
             return self._sesskey
@@ -156,7 +156,7 @@ class Moodle:
         m = re.search(r'"sesskey":"([^"]+)"', r.text)
         if not m:
             if 'name="username"' in r.text:
-                raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+                raise SessionExpiredError("انتهت الجلسة.")
             raise MoodleError("تعذر جلب البيانات من مودل، حاول تاني.")
         self._sesskey = m.group(1); self._sesskey_time = time.time()
         return self._sesskey
@@ -165,14 +165,14 @@ class Moodle:
         s = make_session(self.cookie)
         payload = [{"index":0,"methodname":function,"args":params}]
         r = s.post(f"{MOODLE}/lib/ajax/service.php?sesskey={sesskey}&info={function}", json=payload, timeout=25)
-        if "/login/index.php" in r.url: raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+        if "/login/index.php" in r.url: raise SessionExpiredError("انتهت الجلسة.")
         try: j = r.json()
         except: raise MoodleError("تعذر جلب البيانات من مودل.")
         if not j or "data" not in j[0]:
             if j and j[0].get("error"):
                 err = str(j[0].get("error","")).lower()
                 if "auth" in err or "login" in err or "session" in err:
-                    raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+                    raise SessionExpiredError("انتهت الجلسة.")
                 raise MoodleError("تعذر جلب البيانات من مودل.")
             raise MoodleError("ajax_fail")
         return j[0]["data"]
@@ -389,7 +389,7 @@ def safe_url(url):
     if not url: return False
     p=urlsplit(url); return (p.scheme=="https" and p.hostname==urlsplit(MOODLE).hostname and not p.username and not p.password)
 def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
-def session_expired_kb(): return K([[B("🔄 إعادة ربط الحساب", callback_data="link")],[B("🏠 القائمة الرئيسية", callback_data="home")]])
+def session_expired_kb(): return K([[B("🔄 إعادة ربط الحساب", callback_data="relink")],[B("🏠 القائمة الرئيسية", callback_data="home")]])
 
 def get_mod_type(mod):
     modname = (mod.get("modname") or "").lower()
@@ -447,8 +447,8 @@ def main_menu(user):
     if not user:
         text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n*مساعدك الجامعي لمتابعة منصة مودل*\n*جامعة الأزهر - غزة*\n\nأهلاً فيك، هاد البوت معمول عشان يسهل عليك متابعة جامعتك من غير ما تضل فاتح المودل كل شوي\n\n*شو بيقدر يعملك؟*\n\n📚 *موادي*\nتابع موادك كلها، وافتح أي مادة وشوف:\n   • 📄 الملفات لحال - ملفات PDF\n   • 🎥 المحاضرات لحال - الباقي كله\n   • 📢 الإعلانات لحال\n\n📝 *واجباتي*\nتابع كل واجباتك، وشوف موعد التسليم، وحالة التسليم، وكم باقي عليه\n\n⏱ *اختباراتي*\nاختار المادة وشوف اختباراتها، موعد إضافتها، موعد الفتح، موعد الانتهاء، وحالتها\n\n📅 *المواعيد*\nكل المواعيد القادمة بمكان واحد، واجبات واختبارات\n\n🔔 *الإشعارات*\nمفعلة تلقائياً، أول ما الدكتور ينزل محاضرة جديدة أو يقرب موعد واجب، بيوصلك إشعار، وبتضغط عليه بيوديك على نفس المادة\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
         return text, K([[B("🔗 ربط حسابي", callback_data="link")],[B("❓ طريقة الربط", callback_data="help")]])
-    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ *حسابك الجامعي مرتبط بنجاح*\n\n*شو بتقدر تعمل هلقيت؟*\n\n📚 *موادي* - افتح موادك، واختار أي مادة وشوف الملفات لحال والمحاضرات لحال والإعلانات لحال\n\n📝 *واجباتي* - شوف كل واجباتك من كل المواد، موعد التسليم، وحالة التسليم\n\n⏱ *اختباراتي* - اختار المادة وشوف إذا إلها اختبارات ولا لأ، وموعدها وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة عندك بمكان واحد\n\n🔔 *الإشعارات* - مفعلة عندك، أول ما تنزل محاضرة جديدة بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🌐 *منصة Moodle* - افتح موقع الجامعة مباشرة\n\n🔓 *فك الربط* - إذا بدك تفك حسابك بأي وقت\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
-    return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔓 فك الربط", callback_data="unlink")]])
+    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ *حسابك الجامعي مرتبط بنجاح*\n\n*شو بتقدر تعمل هلقيت؟*\n\n📚 *موادي* - افتح موادك، واختار أي مادة وشوف الملفات لحال والمحاضرات لحال والإعلانات لحال\n\n📝 *واجباتي* - شوف كل واجباتك من كل المواد، موعد التسليم، وحالة التسليم\n\n⏱ *اختباراتي* - اختار المادة وشوف إذا إلها اختبارات ولا لأ، وموعدها وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة عندك بمكان واحد\n\n🔔 *الإشعارات* - مفعلة عندك، أول ما تنزل محاضرة جديدة بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🌐 *منصة Moodle* - افتح موقع الجامعة مباشرة\n\n🔄 *إعادة ربط الحساب* - اذا مودل سجل خروجك بعد مدة، اربط من جديد من هون\n\n🔓 *فك الربط* - إذا بدك تفك حسابك بأي وقت\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
+    return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔄 إعادة ربط الحساب", callback_data="relink")],[B("🔓 فك الربط", callback_data="unlink")]])
 
 def paginate(items, page, kind, title, formatter):
     max_page=max(0,(len(items)-1)//PAGE_SIZE); page=min(max(page,0),max_page); start=page*PAGE_SIZE; rows=items[start:start+PAGE_SIZE]
@@ -511,7 +511,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        # حذف طبيعي بدون أنيميشن
         try: await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
         except Exception: pass
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل\n\n⚠️ *ملاحظة:* بعد ما تبعت كلمة السر، احذفها بايدك من الشات، لأن البوت ما بيقدر يحذف رسائلك.", cancel_kb())
@@ -522,7 +521,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
         msg_id = update.message.message_id
-        # محاولة حذف - تيليجرام غالباً بيرفض حذف رسالة المستخدم، فبنحكيلك بصراحة
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             deleted = True
@@ -540,7 +538,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 uid=int(m.group(1)) if m else 0
             await asyncio.to_thread(save_user_direct, tg_id, uid, fullname, cookie)
             context.user_data.pop("step", None); context.user_data.pop("prompt_id", None)
-            # رسالة جديدة مش تعديل، عشان قائمة المحادثات تتحدث
             try: await context.bot.delete_message(chat_id=chat_id, message_id=prompt_id)
             except Exception: pass
             welcome = f"🎓 *أهلاً وسهلاً بك، {escape_md(fullname)}*\n━━━━━━━━━━━━━━━━━\n\n✅ *تم ربط حسابك بنجاح!*\n\n"
@@ -566,7 +563,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with user_lock(tg_id):
         try: await dispatch(query, context, tg_id)
         except SessionExpiredError:
-            try: await query.edit_message_text("⚠️ *انتهت صلاحية الربط*\n━━━━━━━━━━━━━━━━━\n\nانتهت جلسة حسابك الجامعي، يرجى إعادة ربط حسابك لاستمرار استقبال الإشعارات ومتابعة المواد.", reply_markup=session_expired_kb(), parse_mode="Markdown")
+            try: await query.edit_message_text("⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان، مش مشكلة من البوت.\n\nاضغط تحت عشان ترجع تربط حسابك من جديد، بياخد منك 10 ثواني بس 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
             except Exception as e: logging.warning(f"session expired edit error: {e}")
         except MoodleError as e:
             try: await query.edit_message_text(f"⚠️ {e}", reply_markup=back_menu())
@@ -584,13 +581,17 @@ async def dispatch(query, context, tg_id):
     if data=="cancel_link":
         context.user_data.clear(); text,kb=main_menu(user); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
     if data=="help":
-        await query.edit_message_text("❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n⚠️ بعد ما تبعت كلمة السر، احذفها بايدك من الشات، لأن البوت ما بيقدر يحذف رسائلك.\n\n🔒 نصيحة: غير كلمة السر بعد الربط من موقع الجامعة.", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()]), parse_mode="Markdown"); return
+        await query.edit_message_text("❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n⚠️ بعد ما تبعت كلمة السر، احذفها بايدك من الشات، لأن البوت ما بيقدر يحذف رسائلك.\n\n🔒 نصيحة: غير كلمة السر بعد الربط من موقع الجامعة.\n\nℹ️ *ملاحظة:* مودل بيعمل تسجيل خروج تلقائي بعد مدة، فاذا طلب منك تربط من جديد، هاد طبيعي.", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()]), parse_mode="Markdown"); return
     if data=="link":
         if user:
-            await query.edit_message_text("✅ حسابك مرتبط بالفعل.", reply_markup=back_menu()); return
+            await query.edit_message_text("✅ حسابك مرتبط بالفعل.\n\nاذا مودل سجل خروجك، اضغط *إعادة ربط الحساب*.", reply_markup=K([[B("🔄 إعادة ربط الحساب", callback_data="relink")], back_button()]), parse_mode="Markdown"); return
         context.user_data["step"]="wait_username"
         context.user_data["prompt_id"]=query.message.message_id
         await query.edit_message_text("🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", reply_markup=cancel_kb(), parse_mode="Markdown"); return
+    if data=="relink":
+        context.user_data["step"]="wait_username"
+        context.user_data["prompt_id"]=query.message.message_id
+        await query.edit_message_text("🔄 *إعادة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\nℹ️ *ليش طلبت منك تربط من جديد؟*\n\nمنصة مودل بتعمل *تسجيل خروج تلقائي* بعد مدة من التسجيل، عشان الأمان.\nهاد اشي طبيعي من الجامعة، مش مشكلة من البوت.\n\nكل ما تخلص الجلسة، رح نطلب منك تربط من جديد، وبتضل بياناتك محفوظة.\n\nابعت *الرقم الجامعي* تبعك 👇", reply_markup=cancel_kb(), parse_mode="Markdown"); return
     if not user:
         text,kb=main_menu(None); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
     if data=="unlink":
@@ -607,7 +608,7 @@ async def dispatch(query, context, tg_id):
             en=data=="notify_on"; await asyncio.to_thread(set_notifications, tg_id, en); user["notifications"]=int(en)
         en=bool(user["notifications"]); st="مفعلة ✅" if en else "متوقفة 🔕"
         last = await asyncio.to_thread(get_last_notifications, tg_id, 5)
-        text = f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📄 محاضرة جديدة\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات\n📢 إعلان جديد\n\n━━━━━━━━━━━━━━━━━\n\n*📩 آخر الإشعارات:*\n\n"
+        text = f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📖 محاضرة جديدة\n🎥 فيديو جديد\n📢 إعلان جديد\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات\n\n❌ *ما بنبعت على ملفات PDF وملفات عادية*\n\n━━━━━━━━━━━━━━━━━\n\n*📩 آخر الإشعارات:*\n\n"
         if not last:
             text += "لا توجد إشعارات بعد.\nلما تنزل محاضرة جديدة أو يقرب موعد واجب، رح يوصلك هون."
         else:
@@ -868,9 +869,9 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                 except SessionExpiredError:
                     try:
                         last = await asyncio.to_thread(get_last_notifications, tg_id, 1)
-                        if not last or "انتهت صلاحية" not in last[0].get("title",""):
-                            await context.bot.send_message(chat_id=tg_id, text="⚠️ *انتهت صلاحية الربط*\n━━━━━━━━━━━━━━━━━\n\nانتهت جلسة حسابك الجامعي، يرجى إعادة ربط حسابك لاستمرار استقبال الإشعارات ومتابعة المواد.", reply_markup=session_expired_kb(), parse_mode="Markdown")
-                            await asyncio.to_thread(save_notification, tg_id, "انتهت صلاحية الربط", "انتهت جلسة حسابك الجامعي")
+                        if not last or "انتهت جلسة" not in last[0].get("title",""):
+                            await context.bot.send_message(chat_id=tg_id, text="⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان.\n\nاضغط *إعادة ربط الحساب* عشان ترجع الإشعارات تشتغل 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
+                            await asyncio.to_thread(save_notification, tg_id, "انتهت جلسة مودل", "مودل عمل تسجيل خروج تلقائي")
                     except Exception as e: logging.warning(f"session expired notify error {tg_id}: {e}")
                     continue
                 try:
@@ -881,16 +882,31 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                                 for mod in sec.get("modules", []):
                                     url = mod.get("url","")
                                     if not url: continue
-                                    if mod.get("modname") in ("assign","quiz"): continue
+                                    # فلتر الاشعارات: بس محاضرات وفيديوهات واعلانات، مش ملفات
+                                    mod_type = get_mod_type(mod)
+                                    if mod_type in ("pdf","file","folder"):
+                                        already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
+                                        if not already:
+                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                        continue
+                                    if mod_type in ("assign","quiz"):
+                                        already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
+                                        if not already:
+                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                        continue
                                     key = f"{c['id']}_{url}_{mod.get('name','')}"
                                     if key in sent_this_run: continue
                                     already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
                                     if not already:
+                                        upload_time = mod.get("timemodified", 0)
+                                        # لا تبعت قديم اكتر من يومين
+                                        if upload_time and upload_time < time.time() - 172800:
+                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                            continue
                                         if is_first_run:
                                             await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
                                             continue
                                         sent_this_run.add(key)
-                                        upload_time = mod.get("timemodified", 0)
                                         upload_text = format_date(upload_time) if upload_time else "غير محدد"
                                         icon, typ, _ = get_mod_info(mod)
                                         await context.bot.send_message(chat_id=tg_id, text=f"🔔 *{typ} جديد نزل*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n{icon} *{typ}:* {escape_md(mod.get('name',''))}\n\n📅 *وقت النزول:*\n{upload_text}", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
