@@ -87,6 +87,7 @@ class Moodle:
         self.cookie = cookie
         self._sesskey = None
         self._sesskey_time = 0
+
     @staticmethod
     def login_with_password(username, password):
         s = requests.Session(); s.headers.update({"User-Agent":"Mozilla/5.0"})
@@ -113,6 +114,7 @@ class Moodle:
         except: pass
         cookie_str = "; ".join([f"{k}={v}" for k,v in s.cookies.get_dict().items()])
         return cookie_str, uid, fullname
+
     def get_sesskey(self):
         if self._sesskey and time.time() - self._sesskey_time < 600:
             return self._sesskey
@@ -123,65 +125,183 @@ class Moodle:
             raise MoodleError("انتهت الجلسة، فك الربط واربط من جديد.")
         self._sesskey = m.group(1); self._sesskey_time = time.time()
         return self._sesskey
-    def call(self, function, **params):
-        try:
-            sesskey = self.get_sesskey()
-            s = make_session(self.cookie)
-            payload = [{"index":0,"methodname":function,"args":params}]
-            r = s.post(f"{MOODLE}/lib/ajax/service.php?sesskey={sesskey}&info={function}", json=payload, timeout=25)
-            j = r.json()
-        except MoodleError: raise
-        except Exception:
-            raise MoodleError("تعذر الاتصال بمنصة الجامعة حالياً.")
+
+    def ajax(self, function, **params):
+        sesskey = self.get_sesskey()
+        s = make_session(self.cookie)
+        payload = [{"index":0,"methodname":function,"args":params}]
+        r = s.post(f"{MOODLE}/lib/ajax/service.php?sesskey={sesskey}&info={function}", json=payload, timeout=25)
+        j = r.json()
         if not j or "data" not in j[0]:
-            raise MoodleError("هذه الخدمة غير متاحة لحسابك.")
+            raise MoodleError("ajax_fail")
         return j[0]["data"]
+
+    # ---------- موادي - بالطريقة اللي بتشتغل مع الكوكيز ----------
     def courses(self, uid):
-        data = self.call("core_enrol_get_users_courses", userid=uid)
-        if not isinstance(data, list): raise MoodleError("تعذر جلب المواد.")
-        return [c for c in data if c.get("visible",1) and c.get("id")]
+        # أول جرب الدالة الرسمية تبعت المودل للواجهة
+        try:
+            data = self.ajax("core_course_get_enrolled_courses_by_timeline_classification", offset=0, limit=100, classification="all", sort="fullname", customfieldname="", customfieldvalue="")
+            courses=[]
+            for c in data.get("courses", []):
+                if c.get("id")==1: continue
+                courses.append({"id": c["id"], "fullname": clean_text(c.get("fullname","")), "shortname": c.get("shortname",""), "visible": 1})
+            if courses:
+                return courses
+        except: pass
+        # بديل: سكرابينج من صفحة my/ بس من قسم My courses
+        s = make_session(self.cookie)
+        r = s.get(MOODLE + "/my/", timeout=20)
+        found={}
+        idx = r.text.find("My courses")
+        part = r.text[idx:idx+200000] if idx!=-1 else r.text
+        for m in re.finditer(r'course/view\.php\?id=(\d+)[^"]*"[^>]*>(.*?)</a>', part, re.DOTALL):
+            cid=m.group(1); name=clean_text(m.group(2))
+            if len(name)<3: continue
+            if name in ["My courses","موادي","Dashboard","Home"]: continue
+            if cid not in found: found[cid]=name
+        return [{"id": int(k), "fullname": v, "visible":1} for k,v in found.items()]
+
     def content(self, course_id):
-        data = self.call("core_course_get_contents", courseid=course_id)
-        if not isinstance(data, list): raise MoodleError("تعذر جلب محتوى المادة.")
-        return data
+        # جرب AJAX الرسمي
+        try:
+            data = self.ajax("core_course_get_contents", courseid=course_id)
+            if isinstance(data, list) and data:
+                return data
+        except: pass
+        # بديل: سكرابينج من صفحة المادة
+        s = make_session(self.cookie)
+        r = s.get(f"{MOODLE}/course/view.php?id={course_id}", timeout=20)
+        sections=[]
+        # قسم واحد فيه كل الروابط
+        mods=[]
+        for m in re.finditer(r'href="([^"]*(?:mod|resource)[^"]*)"[^>]*>.*?(?:<span[^>]*class="instancename"[^>]*>(.*?)</span>|>([^<]{3,100})</a>)', r.text, re.DOTALL):
+            url=m.group(1); name=clean_text(m.group(2) or m.group(3) or "")
+            if len(name)<3: continue
+            if "course/view" in url: continue
+            modname="resource"
+            if "/assign/" in url: modname="assign"
+            elif "/quiz/" in url: modname="quiz"
+            elif "/url/" in url: modname="url"
+            elif "/forum/" in url: modname="forum"
+            elif "/folder/" in url: modname="folder"
+            elif "/page/" in url: modname="page"
+            mods.append({"id": len(mods)+1, "name": name, "modname": modname, "url": url if url.startswith("http") else MOODLE+url, "visible":1, "uservisible": True})
+        # شيل التكرار
+        seen=set(); uniq=[]
+        for mm in mods:
+            if mm["url"] not in seen:
+                seen.add(mm["url"]); uniq.append(mm)
+        return [{"id":0,"name":"المحتوى","visible":1,"uservisible":True,"modules":uniq}]
+
     def assignments(self, uid):
         courses = self.courses(uid)
         if not courses: return []
-        params = {f"courseids[{i}]": c["id"] for i,c in enumerate(courses)}
-        data = self.call("mod_assign_get_assignments", **params)
-        if not isinstance(data, dict) or "courses" not in data: raise MoodleError("تعذر جلب الواجبات.")
-        allowed = {c["id"] for c in courses}
         results=[]
-        for course in data["courses"]:
-            if course["id"] not in allowed: continue
-            for item in course.get("assignments",[]):
-                if not item.get("visible",1): continue
-                results.append({**item, "course_name": course.get("fullname","مادة")})
-        return results
+        s = make_session(self.cookie)
+        for c in courses:
+            cid = c["id"]; cname = c.get("fullname","مادة")
+            try:
+                r = s.get(f"{MOODLE}/mod/assign/index.php?id={cid}", timeout=20)
+                for m in re.finditer(r'href="[^"]*mod/assign/view\.php\?id=(\d+)[^"]*"[^>]*>(.*?)</a>', r.text, re.DOTALL):
+                    aname=clean_text(m.group(2))
+                    if len(aname)<3: continue
+                    # حاول جيب موعد التسليم من نفس الصفحة
+                    duedate=0
+                    # بندور على تاريخ بعد الاسم
+                    # مودل بيحط التاريخ بعمود Due date
+                    results.append({"id": int(m.group(1)), "name": aname, "fullname": aname, "course_name": cname, "course": cid, "cmid": int(m.group(1)), "duedate": duedate, "visible":1})
+                # لو فش من index، جرب صفحة المادة
+                if not any(x.get("course")==cid for x in results):
+                    rc = s.get(f"{MOODLE}/course/view.php?id={cid}", timeout=20)
+                    for m in re.finditer(r'href="[^"]*mod/assign/view\.php\?id=(\d+)[^"]*"[^>]*>.*?<span[^>]*class="instancename"[^>]*>(.*?)</span>', rc.text, re.DOTALL):
+                        aname=clean_text(m.group(2))
+                        if len(aname)<3: continue
+                        if not any(x.get("cmid")==int(m.group(1)) for x in results):
+                            results.append({"id": int(m.group(1)), "name": aname, "fullname": aname, "course_name": cname, "course": cid, "cmid": int(m.group(1)), "duedate": 0, "visible":1})
+            except: continue
+        # شيل التكرار + حاول جيب موعد التسليم لكل واجب من صفحته
+        seen=set(); uniq=[]
+        for a in results:
+            if a["cmid"] not in seen:
+                seen.add(a["cmid"]); uniq.append(a)
+        # جيب duedate من صفحة كل واجب (أول 10 بس عشان السرعة)
+        for a in uniq[:15]:
+            try:
+                ra = s.get(f"{MOODLE}/mod/assign/view.php?id={a['cmid']}", timeout=15)
+                # Due date بيكون بصيغة timestamp أو تاريخ
+                mdate = re.search(r'Due date.*?(\d{2}/\d{2}/\d{4})', ra.text, re.DOTALL)
+                if mdate:
+                    try:
+                        dt = datetime.strptime(mdate.group(1), "%d/%m/%Y")
+                        a["duedate"] = int(dt.timestamp())
+                    except: pass
+                # جرب timestamp مخفي
+                mts = re.search(r'duedate["\']?\s*[:=]\s*(\d{10})', ra.text)
+                if mts:
+                    a["duedate"] = int(mts.group(1))
+            except: pass
+        return uniq
+
     def submission(self, aid, uid):
-        data = self.call("mod_assign_get_submission_status", assignid=aid, userid=uid)
-        if not isinstance(data, dict): raise MoodleError("تعذر جلب حالة التسليم.")
-        attempt = data.get("lastattempt") or {}
-        sub = attempt.get("submission") or attempt.get("teamsubmission") or {}
-        return sub.get("status","")
+        # aid هون هو cmid، جيب الحالة من صفحة الواجب
+        try:
+            s = make_session(self.cookie)
+            r = s.get(f"{MOODLE}/mod/assign/view.php?id={aid}", timeout=20)
+            if "Submitted for grading" in r.text or "تم التسليم" in r.text:
+                return "submitted"
+            if "Draft" in r.text and "Submission status" in r.text:
+                return "draft"
+            return "new"
+        except:
+            return ""
+
     def quizzes(self, uid):
         courses = self.courses(uid)
         if not courses: return []
-        params = {f"courseids[{i}]": c["id"] for i,c in enumerate(courses)}
-        data = self.call("mod_quiz_get_quizzes_by_courses", **params)
-        if not isinstance(data, dict) or "quizzes" not in data: raise MoodleError("تعذر جلب الاختبارات.")
-        names = {c["id"]: c.get("fullname","مادة") for c in courses}
-        return [{**q, "course_name": names[q["course"]]} for q in data["quizzes"] if q.get("course") in names]
-    def grades(self, course_id, uid):
-        data = self.call("gradereport_user_get_grade_items", courseid=course_id, userid=uid)
-        if not isinstance(data, dict) or "usergrades" not in data: raise MoodleError("تعذر جلب العلامات.")
+        s = make_session(self.cookie)
         results=[]
-        for user in data["usergrades"]:
-            if int(user.get("userid", uid)) != uid: continue
-            for item in user.get("gradeitems",[]):
-                if item.get("gradehidden") or item.get("gradehiddenbydate") or item.get("gradeishidden"): continue
-                results.append(item)
-        return results
+        for c in courses:
+            cid=c["id"]; cname=c.get("fullname","مادة")
+            try:
+                r = s.get(f"{MOODLE}/mod/quiz/index.php?id={cid}", timeout=20)
+                for m in re.finditer(r'href="[^"]*mod/quiz/view\.php\?id=(\d+)[^"]*"[^>]*>(.*?)</a>', r.text, re.DOTALL):
+                    qname=clean_text(m.group(2))
+                    if len(qname)<3: continue
+                    results.append({"id": int(m.group(1)), "name": qname, "fullname": qname, "course": cid, "course_name": cname, "coursemodule": int(m.group(1)), "timeopen": 0, "timeclose": 0})
+                if not any(x.get("course")==cid for x in results):
+                    rc = s.get(f"{MOODLE}/course/view.php?id={cid}", timeout=20)
+                    for m in re.finditer(r'href="[^"]*mod/quiz/view\.php\?id=(\d+)[^"]*"[^>]*>.*?<span[^>]*class="instancename"[^>]*>(.*?)</span>', rc.text, re.DOTALL):
+                        qname=clean_text(m.group(2))
+                        if len(qname)<3: continue
+                        if not any(x.get("coursemodule")==int(m.group(1)) for x in results):
+                            results.append({"id": int(m.group(1)), "name": qname, "fullname": qname, "course": cid, "course_name": cname, "coursemodule": int(m.group(1)), "timeopen": 0, "timeclose": 0})
+            except: continue
+        seen=set(); uniq=[]
+        for q in results:
+            if q["coursemodule"] not in seen:
+                seen.add(q["coursemodule"]); uniq.append(q)
+        return uniq
+
+    def grades(self, course_id, uid):
+        s = make_session(self.cookie)
+        try:
+            r = s.get(f"{MOODLE}/grade/report/user/index.php?id={course_id}", timeout=20)
+            results=[]
+            # جدول العلامات: كل سطر فيه اسم + علامة
+            for m in re.finditer(r'class="gradeitemheader"[^>]*>(.*?)</td>.*?(?:class="grade"[^>]*>(.*?)</td>.*?class="range"[^>]*>(.*?)</td>)?', r.text, re.DOTALL):
+                name=clean_text(m.group(1))
+                if len(name)<2: continue
+                if name in ["Grade item","عنصر التقدير","Category","الفئة"]: continue
+                grade=clean_text(m.group(2) or "") if m.group(2) else "—"
+                maxg=clean_text(m.group(3) or "") if m.group(3) else "—"
+                # نظف العلامة من HTML زيادة
+                grade=re.sub(r'<[^>]+>','',grade).strip()
+                if not grade: grade="—"
+                results.append({"itemname": name, "gradeformatted": grade, "grademaxformatted": maxg})
+            if results:
+                return results
+        except: pass
+        return []
 
 @app_web.route("/")
 def home(): return "Azhar Plus is Running!"
@@ -273,6 +393,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username=context.user_data.get("username"); password=text
         try: await update.message.delete()
         except: pass
+        await edit_prompt(context, chat_id, prompt_id, "🗑️ تم حذف رسالة كلمة المرور ✅", None)
+        await asyncio.sleep(1)
         await edit_prompt(context, chat_id, prompt_id, "⏳ جاري الربط...", None)
         try:
             cookie, uid, fullname = await asyncio.to_thread(Moodle.login_with_password, username, password)
