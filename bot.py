@@ -358,12 +358,10 @@ def is_pdf_mod(mod):
     return False
 
 def is_lecture_mod(mod):
-    # أي PDF مش محاضرة، بيروح للملفات - الباقي كله محاضرة
     if is_pdf_mod(mod): return False
     return True
 
 def is_file_mod(mod):
-    # بس PDF بيروح للملفات، والـ folder
     if mod.get("modname","") == "folder": return True
     if is_pdf_mod(mod): return True
     return False
@@ -434,7 +432,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        # الرقم الجامعي مش ضروري ينحذف، بيضل عادي
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
+        except:
+            try: await update.message.delete()
+            except: pass
+        await asyncio.sleep(0.6)
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل", cancel_kb())
         if not ok:
             msg=await update.message.reply_text("🔗 *ربط حسابي*\n\nهلأ ابعت *كلمة السر*.", reply_markup=cancel_kb(), parse_mode="Markdown")
@@ -443,24 +446,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
         msg_id = update.message.message_id
-        # كلمة السر بس اللي بتنحذف
-        deleted = False
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
-            deleted = True
-        except Exception as e:
-            print(f"Delete failed 1: {e}", flush=True)
-            try:
-                await update.message.delete()
-                deleted = True
-            except Exception as e2:
-                print(f"Delete failed 2: {e2}", flush=True)
-                deleted = False
-        if deleted:
-            await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
-        else:
-            await edit_prompt(context, chat_id, prompt_id, "⚠️ *ما قدرت أحذف رسالة كلمة السر تلقائياً*\n\nاضغط عليها مطولاً واحذفها انت، وبعدين رح أكمل الربط.\n\n🔒 للأمان، احذفها من عندك.", None)
-            await asyncio.sleep(2)
+        except:
+            try: await update.message.delete()
+            except: pass
+        await asyncio.sleep(0.6)
+        await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
         await asyncio.sleep(0.8)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
