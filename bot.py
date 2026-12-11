@@ -485,10 +485,9 @@ def get_events(api, uid):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tg_id=update.effective_user.id
     try:
-        async with user_lock(tg_id):
-            user=await asyncio.to_thread(get_user, tg_id)
-            text,kb=main_menu(user)
-            await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+        user=await asyncio.to_thread(get_user, tg_id)
+        text,kb=main_menu(user)
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
     except Exception as e: logging.warning(f"start error {tg_id}: {e}"); await update.message.reply_text("⚠️ تعذر قراءة بيانات حسابك.")
 
 async def edit_prompt(context, chat_id, prompt_id, text, kb=None):
@@ -560,18 +559,29 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("استخدم البوت في محادثة خاصة.", show_alert=True); return
     await query.answer()
     tg_id=update.effective_user.id
-    async with user_lock(tg_id):
-        try: await dispatch(query, context, tg_id)
-        except SessionExpiredError:
-            try: await query.edit_message_text("⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان، مش مشكلة من البوت.\n\nاضغط تحت عشان ترجع تربط حسابك من جديد، بياخد منك 10 ثواني بس 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
-            except Exception as e: logging.warning(f"session expired edit error: {e}")
-        except MoodleError as e:
-            try: await query.edit_message_text(f"⚠️ {e}", reply_markup=back_menu())
-            except Exception as e2: logging.warning(f"moodle error edit: {e2}")
-        except Exception as e:
-            logging.warning(f"button_handler error {tg_id}: {e}")
-            try: await query.edit_message_text("⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", reply_markup=back_menu())
-            except Exception: pass
+    lock = user_lock(tg_id)
+    # اذا القفل ماسك، ما نعلق، بنجرب 3 ثواني بس
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=3)
+    except asyncio.TimeoutError:
+        try: await query.edit_message_text("⏳ البوت مشغول شوي، اضغط تاني بعد ثانية.", reply_markup=back_menu())
+        except: pass
+        return
+    try:
+        await dispatch(query, context, tg_id)
+    except SessionExpiredError:
+        try: await query.edit_message_text("⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان، مش مشكلة من البوت.\n\nاضغط تحت عشان ترجع تربط حسابك من جديد، بياخد منك 10 ثواني بس 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
+        except Exception as e: logging.warning(f"session expired edit error: {e}")
+    except MoodleError as e:
+        try: await query.edit_message_text(f"⚠️ {e}", reply_markup=back_menu())
+        except Exception as e2: logging.warning(f"moodle error edit: {e2}")
+    except Exception as e:
+        logging.warning(f"button_handler error {tg_id}: {e}")
+        try: await query.edit_message_text("⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", reply_markup=back_menu())
+        except Exception: pass
+    finally:
+        try: lock.release()
+        except: pass
 
 async def dispatch(query, context, tg_id):
     data=query.data; user=await asyncio.to_thread(get_user, tg_id)
@@ -855,94 +865,94 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
     subs=await asyncio.to_thread(get_subscribers)
     for tg_id in subs:
         try:
-            async with user_lock(tg_id):
-                user=await asyncio.to_thread(get_user, tg_id)
-                if not user or not user["notifications"]: continue
-                api=Moodle(user["token"]); uid=user["moodle_id"]
-                with database() as cur:
-                    cur.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=%s", (tg_id,))
-                    total_seen = cur.fetchone()["c"]
-                is_first_run = (total_seen == 0)
-                sent_this_run = set()
+            # بدون قفل هون، عشان ما يعلق أزرار المستخدم
+            user=await asyncio.to_thread(get_user, tg_id)
+            if not user or not user["notifications"]: continue
+            api=Moodle(user["token"]); uid=user["moodle_id"]
+            with database() as cur:
+                cur.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=%s", (tg_id,))
+                total_seen = cur.fetchone()["c"]
+            is_first_run = (total_seen == 0)
+            sent_this_run = set()
+            try:
+                courses = await asyncio.to_thread(api.courses, uid)
+            except SessionExpiredError:
                 try:
-                    courses = await asyncio.to_thread(api.courses, uid)
-                except SessionExpiredError:
+                    last = await asyncio.to_thread(get_last_notifications, tg_id, 1)
+                    if not last or "انتهت جلسة" not in last[0].get("title",""):
+                        await context.bot.send_message(chat_id=tg_id, text="⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان.\n\nاضغط *إعادة ربط الحساب* عشان ترجع الإشعارات تشتغل 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
+                        await asyncio.to_thread(save_notification, tg_id, "انتهت جلسة مودل", "مودل عمل تسجيل خروج تلقائي")
+                except Exception as e: logging.warning(f"session expired notify error {tg_id}: {e}")
+                continue
+            try:
+                for c in courses:
                     try:
-                        last = await asyncio.to_thread(get_last_notifications, tg_id, 1)
-                        if not last or "انتهت جلسة" not in last[0].get("title",""):
-                            await context.bot.send_message(chat_id=tg_id, text="⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان.\n\nاضغط *إعادة ربط الحساب* عشان ترجع الإشعارات تشتغل 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
-                            await asyncio.to_thread(save_notification, tg_id, "انتهت جلسة مودل", "مودل عمل تسجيل خروج تلقائي")
-                    except Exception as e: logging.warning(f"session expired notify error {tg_id}: {e}")
-                    continue
-                try:
-                    for c in courses:
-                        try:
-                            sections = await asyncio.to_thread(api.content, c["id"])
-                            for sec in sections:
-                                for mod in sec.get("modules", []):
-                                    url = mod.get("url","")
-                                    if not url: continue
-                                    # فلتر الاشعارات: بس محاضرات وفيديوهات واعلانات، مش ملفات
-                                    mod_type = get_mod_type(mod)
-                                    if mod_type in ("pdf","file","folder"):
-                                        already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
-                                        if not already:
-                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                        continue
-                                    if mod_type in ("assign","quiz"):
-                                        already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
-                                        if not already:
-                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                        continue
-                                    key = f"{c['id']}_{url}_{mod.get('name','')}"
-                                    if key in sent_this_run: continue
+                        sections = await asyncio.to_thread(api.content, c["id"])
+                        for sec in sections:
+                            for mod in sec.get("modules", []):
+                                url = mod.get("url","")
+                                if not url: continue
+                                mod_type = get_mod_type(mod)
+                                if mod_type in ("pdf","file","folder"):
                                     already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
                                     if not already:
-                                        upload_time = mod.get("timemodified", 0)
-                                        # لا تبعت قديم اكتر من يومين
-                                        if upload_time and upload_time < time.time() - 172800:
-                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                            continue
-                                        if is_first_run:
-                                            await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                            continue
-                                        sent_this_run.add(key)
-                                        upload_text = format_date(upload_time) if upload_time else "غير محدد"
-                                        icon, typ, _ = get_mod_info(mod)
-                                        await context.bot.send_message(chat_id=tg_id, text=f"🔔 *{typ} جديد نزل*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n{icon} *{typ}:* {escape_md(mod.get('name',''))}\n\n📅 *وقت النزول:*\n{upload_text}", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
                                         await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                        await asyncio.to_thread(save_notification, tg_id, f"{typ} جديد نزل", f"{c.get('fullname','مادة')} - {mod.get('name','')}")
-                        except SessionExpiredError: raise
-                        except Exception as e: logging.warning(f"check course {c.get('id')} error {tg_id}: {e}"); continue
-                except SessionExpiredError:
+                                    continue
+                                if mod_type in ("assign","quiz"):
+                                    already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
+                                    if not already:
+                                        await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                    continue
+                                key = f"{c['id']}_{url}_{mod.get('name','')}"
+                                if key in sent_this_run: continue
+                                already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
+                                if not already:
+                                    upload_time = mod.get("timemodified", 0)
+                                    if upload_time and upload_time < time.time() - 172800:
+                                        await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                        continue
+                                    if is_first_run:
+                                        await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                        continue
+                                    sent_this_run.add(key)
+                                    now_text = datetime.now(TZ).strftime("%d/%m/%Y - %I:%M %p").replace("AM","ص").replace("PM","م")
+                                    upload_text = format_date(upload_time) if upload_time else now_text
+                                    icon, typ, _ = get_mod_info(mod)
+                                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *{typ} جديد نزل*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n{icon} *{typ}:* {escape_md(mod.get('name',''))}\n\n📅 *وقت النزول:*\n{upload_text}\n\n🕐 *وصلتك الساعة:*\n{now_text}", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
+                                    await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                    await asyncio.to_thread(save_notification, tg_id, f"{typ} جديد نزل", f"{c.get('fullname','مادة')} - {mod.get('name','')}")
+                    except SessionExpiredError: raise
+                    except Exception as e: logging.warning(f"check course {c.get('id')} error {tg_id}: {e}"); continue
+            except SessionExpiredError:
+                continue
+            except Exception as e: logging.warning(f"check courses error {tg_id}: {e}"); continue
+            try: events,_=await asyncio.to_thread(get_events, api, uid)
+            except SessionExpiredError: continue
+            except Exception as e: logging.warning(f"check events error {tg_id}: {e}"); continue
+            now=time.time()
+            for ev in events:
+                d=ev["deadline"]
+                if not now<d<=now+86400: continue
+                if await asyncio.to_thread(reminder_sent, tg_id, ev["id"], d): continue
+                if is_first_run:
+                    await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
                     continue
-                except Exception as e: logging.warning(f"check courses error {tg_id}: {e}"); continue
-                try: events,_=await asyncio.to_thread(get_events, api, uid)
-                except SessionExpiredError: continue
-                except Exception as e: logging.warning(f"check events error {tg_id}: {e}"); continue
-                now=time.time()
-                for ev in events:
-                    d=ev["deadline"]
-                    if not now<d<=now+86400: continue
-                    if await asyncio.to_thread(reminder_sent, tg_id, ev["id"], d): continue
-                    if is_first_run:
-                        await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
-                        continue
-                    if ev.get("assign_id"):
-                        try:
-                            st=await asyncio.to_thread(api.submission, ev["assign_id"], uid)
-                            if st=="submitted": continue
-                        except SessionExpiredError: break
-                        except MoodleError: pass
-                    btns=[]
-                    if ev.get("assign_id"): btns.append([B("📝 فتح نفس الواجب", callback_data=f"a_{ev['assign_id']}")])
-                    if ev.get("course_id"): btns.append([B("📚 فتح نفس المادة", callback_data=f"c_{ev['course_id']}")])
-                    btns.append([B("🏠 القائمة الرئيسية", callback_data="home")])
+                if ev.get("assign_id"):
                     try:
-                        await context.bot.send_message(chat_id=tg_id, text=f"🔔 *تذكير من Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(ev['type'])}*\n\n📝 {escape_md(ev['name'])}\n\n📚 *المادة:* {escape_md(ev['course'])}\n\n📅 *الموعد:* {format_date(d)}", reply_markup=K(btns), parse_mode="Markdown")
-                        await asyncio.to_thread(save_notification, tg_id, f"تذكير: {ev['type']}", f"{ev['name']} - {ev['course']}")
-                        await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
-                    except Exception as e: logging.warning(f"reminder send error {tg_id}: {e}")
+                        st=await asyncio.to_thread(api.submission, ev["assign_id"], uid)
+                        if st=="submitted": continue
+                    except SessionExpiredError: break
+                    except MoodleError: pass
+                btns=[]
+                if ev.get("assign_id"): btns.append([B("📝 فتح نفس الواجب", callback_data=f"a_{ev['assign_id']}")])
+                if ev.get("course_id"): btns.append([B("📚 فتح نفس المادة", callback_data=f"c_{ev['course_id']}")])
+                btns.append([B("🏠 القائمة الرئيسية", callback_data="home")])
+                try:
+                    now_text = datetime.now(TZ).strftime("%d/%m/%Y - %I:%M %p").replace("AM","ص").replace("PM","م")
+                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *تذكير من Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(ev['type'])}*\n\n📝 {escape_md(ev['name'])}\n\n📚 *المادة:* {escape_md(ev['course'])}\n\n📅 *الموعد:* {format_date(d)}\n\n🕐 *وصلتك الساعة:*\n{now_text}", reply_markup=K(btns), parse_mode="Markdown")
+                    await asyncio.to_thread(save_notification, tg_id, f"تذكير: {ev['type']}", f"{ev['name']} - {ev['course']}")
+                    await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
+                except Exception as e: logging.warning(f"reminder send error {tg_id}: {e}")
         except Exception as e: logging.warning(f"Reminder error {tg_id}: {e}")
 
 def run_web():
