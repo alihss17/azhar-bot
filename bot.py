@@ -179,7 +179,11 @@ class Moodle:
                     mods=[]
                     for mod in sec.get("modules", []):
                         if not mod.get("visible",1): continue
-                        mods.append({"id": mod.get("id",0), "name": clean_text(mod.get("name","")), "modname": mod.get("modname",""), "url": mod.get("url",""), "visible":1, "uservisible": True, "description": clean_text(mod.get("description",""))[:200], "timemodified": mod.get("timemodified", 0)})
+                        filename=""; mimetype=""
+                        for cnt in mod.get("contents", []) or []:
+                            if cnt.get("filename"):
+                                filename=cnt.get("filename",""); mimetype=cnt.get("mimetype",""); break
+                        mods.append({"id": mod.get("id",0), "name": clean_text(mod.get("name","")), "modname": mod.get("modname",""), "url": mod.get("url",""), "visible":1, "uservisible": True, "description": clean_text(mod.get("description",""))[:200], "timemodified": mod.get("timemodified", 0), "filename": filename, "mimetype": mimetype})
                     out.append({"id": sec.get("id",0), "name": clean_text(sec.get("name","")), "visible":1, "uservisible":True, "modules": mods})
                 return out
         except: pass
@@ -198,7 +202,7 @@ class Moodle:
             elif "/folder/" in url: modname="folder"
             elif "/page/" in url: modname="page"
             elif "/label/" in url: continue
-            mods.append({"id": len(mods)+1, "name": name, "modname": modname, "url": url if url.startswith("http") else MOODLE+url, "visible":1, "uservisible": True, "description": "", "timemodified": 0})
+            mods.append({"id": len(mods)+1, "name": name, "modname": modname, "url": url if url.startswith("http") else MOODLE+url, "visible":1, "uservisible": True, "description": "", "timemodified": 0, "filename": name, "mimetype": ""})
         seen=set(); uniq=[]
         for mm in mods:
             if mm["url"] not in seen:
@@ -345,16 +349,27 @@ def safe_url(url):
     p=urlsplit(url); return (p.scheme=="https" and p.hostname==urlsplit(MOODLE).hostname and not p.username and not p.password)
 def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
 
+def is_lecture_mod(mod):
+    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
+    filename = (mod.get("filename","") or "").lower()
+    name = (mod.get("name","") or "").lower()
+    mimetype = (mod.get("mimetype","") or "").lower()
+    desc = (mod.get("description","") or "").lower()
+    video_exts = (".mp4",".mov",".mkv",".webm",".avi",".m4v",".mp3",".wav",".ogg")
+    if filename.endswith(video_exts): return True
+    if name.endswith(video_exts): return True
+    if "video" in mimetype or "audio" in mimetype: return True
+    if any(x in url for x in ["youtube","youtu","vimeo","video","mp4",".mov",".webm"]): return True
+    if mn=="page": return True
+    if "youtube" in desc or "youtu" in desc or "vimeo" in desc or "<video" in desc or "mp4" in desc: return True
+    return False
+
 def is_file_mod(mod):
+    if is_lecture_mod(mod):
+        return False
     mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
     if mn in ("resource","folder"): return True
     if mn=="url" and not any(x in url for x in ["youtube","youtu","vimeo","video","mp4"]): return True
-    return False
-def is_lecture_mod(mod):
-    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
-    if mn in ("page",): return True
-    if mn=="url" and any(x in url for x in ["youtube","youtu","vimeo","video","mp4"]): return True
-    if mn=="resource" and any(x in url for x in ["mp4","video","youtube","youtu"]): return True
     return False
 
 def main_menu(user):
@@ -432,10 +447,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
-        # حذف رسالة كلمة السر فقط - تيليجرام بيعمل انيميشن التناثر زي الفيديو، ما بنبعت أي رسالة جديدة
         try: await update.message.delete()
         except: pass
-        # نفس الرسالة الوحدة بتتبدل: تم الحذف -> جاري الربط
         await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
         await asyncio.sleep(0.8)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
@@ -549,7 +562,8 @@ async def dispatch(query, context, tg_id):
                 elif modname=="folder": typ="📁 مجلد ملفات"; extra="هذا مجلد فيه عدة ملفات للمحاضرة."
                 elif modname=="page": typ="📖 محاضرة"; extra="هذه محاضرة شرح، اضغط لفتحها."
                 else: typ="📚 محتوى"; extra="اضغط لفتح المحتوى."
-                has_video = "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower() or "video" in str(modname).lower()
+                has_video = is_lecture_mod(mod) and (mod.get("modname")!="page" or "youtube" in url.lower() or "youtu" in url.lower())
+                if mod.get("filename","").lower().endswith((".mp4",".mov",".mkv",".webm",".avi")): has_video=True
                 text = f"📄 *تفاصيل المحاضرة*\n━━━━━━━━━━━━━━━━━\n\n📌 *الاسم:* {name}\n\n📁 *القسم:* {sec}\n\n*النوع:* {typ}\n\n"
                 if mod.get("timemodified"):
                     text += f"📅 *وقت نزول المحاضرة:*\n{format_date(mod.get('timemodified'))}\n\n"
@@ -658,9 +672,10 @@ async def dispatch(query, context, tg_id):
         max_page=max(0,(len(lects)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=lects[start:start+PAGE_SIZE]
         text=f"*🎥 المحاضرات* ({len(lects)})\n━━━━━━━━━━━━━━━━━\n\n"; buttons=[]
         for pos, mod in enumerate(rows):
-            real_idx=start+pos; name=escape_md(mod.get("name","")); url=(mod.get("url","") or "").lower(); has_vid = "youtube" in url or "youtu" in url or "vimeo" in url or "video" in url; icon="🎥" if has_vid or mod.get("modname") in ("page",) else "📖"; text+=f"{start+pos+1}. {icon} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n"
+            real_idx=start+pos; name=escape_md(mod.get("name","")); url=(mod.get("url","") or "").lower(); has_vid = is_lecture_mod(mod); icon="🎥" if has_vid else "📖"; text+=f"{start+pos+1}. {icon} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n"
             if mod.get("timemodified"): text+=f"   📅 {format_date(mod.get('timemodified'))}\n"
-            if has_vid: text+=f"   🎥 *يوجد فيديو توضيحي*\n"
+            if has_vid and mod.get("modname")!="page": text+=f"   🎥 *فيديو*\n"
+            elif has_vid: text+=f"   🎥 *يوجد فيديو توضيحي*\n"
             text+=f"\n"; buttons.append([B(f"{icon} {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
         if not rows: text+="لا توجد محاضرات لهذه المادة حالياً.\n"
         text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
