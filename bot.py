@@ -207,11 +207,16 @@ class Moodle:
                     mods=[]
                     for mod in sec.get("modules", []):
                         if not mod.get("visible",1): continue
-                        filename=""; mimetype=""
+                        filename=""; mimetype=""; fileurl=""; real_time=mod.get("timemodified",0)
+                        # الوقت الحقيقي من الملف نفسه، مش من الموديول، لأنه أدق
                         for cnt in mod.get("contents", []) or []:
                             if cnt.get("filename"):
-                                filename=cnt.get("filename",""); mimetype=cnt.get("mimetype",""); break
-                        mods.append({"id": mod.get("id",0), "name": clean_text(mod.get("name","")), "modname": mod.get("modname",""), "url": mod.get("url",""), "visible":1, "uservisible": True, "description": clean_text(mod.get("description",""))[:300], "timemodified": mod.get("timemodified", 0), "filename": filename, "mimetype": mimetype})
+                                filename=cnt.get("filename",""); mimetype=cnt.get("mimetype",""); fileurl=cnt.get("fileurl","")
+                                # timemodified تبع الملف هو وقت الرفع الحقيقي
+                                if cnt.get("timemodified"):
+                                    real_time = cnt.get("timemodified")
+                                break
+                        mods.append({"id": mod.get("id",0), "name": clean_text(mod.get("name","")), "modname": mod.get("modname",""), "url": mod.get("url",""), "visible":1, "uservisible": True, "description": clean_text(mod.get("description",""))[:300], "timemodified": real_time, "filename": filename, "mimetype": mimetype, "fileurl": fileurl})
                     out.append({"id": sec.get("id",0), "name": clean_text(sec.get("name","")), "visible":1, "uservisible":True, "modules": mods})
                 return out
         except SessionExpiredError: raise
@@ -234,7 +239,8 @@ class Moodle:
             elif "/label/" in url: modname="label"
             elif "/book/" in url: modname="book"
             else: modname="resource"
-            mods.append({"id": abs(hash(url)) % 1000000, "name": name, "modname": modname, "url": url if url.startswith("http") else MOODLE+url, "visible":1, "uservisible": True, "description": "", "timemodified": 0, "filename": name, "mimetype": ""})
+            # في الـ HTML ما في وقت، بنخليه 0 عشان ما نكذب ونقول اليوم
+            mods.append({"id": abs(hash(url)) % 1000000, "name": name, "modname": modname, "url": url if url.startswith("http") else MOODLE+url, "visible":1, "uservisible": True, "description": "", "timemodified": 0, "filename": name, "mimetype": "", "fileurl": ""})
         seen=set(); uniq=[]
         for mm in mods:
             if mm["url"] not in seen:
@@ -379,9 +385,9 @@ def home(): return "Azhar Plus is Running!"
 def cut(text, size=100): return str(text or "")[:size]
 def item_name(item): return str(item.get("fullname") or item.get("name") or "بدون اسم")
 def format_date(ts):
-    if not ts: return "غير محدد"
+    if not ts: return "غير معروف"
     try: return datetime.fromtimestamp(int(ts), TZ).strftime("%d/%m/%Y - %I:%M %p").replace("AM","ص").replace("PM","م")
-    except: return "غير محدد"
+    except: return "غير معروف"
 def user_lock(tg_id): return locks.setdefault(tg_id, asyncio.Lock())
 def back_button(): return [B("🏠 القائمة الرئيسية", callback_data="home")]
 def back_menu(): return K([back_button()])
@@ -390,6 +396,17 @@ def safe_url(url):
     p=urlsplit(url); return (p.scheme=="https" and p.hostname==urlsplit(MOODLE).hostname and not p.username and not p.password)
 def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
 def session_expired_kb(): return K([[B("🔄 إعادة ربط الحساب", callback_data="relink")],[B("🏠 القائمة الرئيسية", callback_data="home")]])
+
+# دالة جديدة: الرسالة تنزل لتحت آخر اشي
+async def show(query, text, kb=None):
+    try:
+        await query.message.delete()
+    except: pass
+    try:
+        await query.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+    except:
+        try: await query.message.reply_text(text, reply_markup=kb)
+        except: pass
 
 def get_mod_type(mod):
     modname = (mod.get("modname") or "").lower()
@@ -560,58 +577,107 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     tg_id=update.effective_user.id
     lock = user_lock(tg_id)
-    # اذا القفل ماسك، ما نعلق، بنجرب 3 ثواني بس
     try:
         await asyncio.wait_for(lock.acquire(), timeout=3)
     except asyncio.TimeoutError:
-        try: await query.edit_message_text("⏳ البوت مشغول شوي، اضغط تاني بعد ثانية.", reply_markup=back_menu())
+        try: await show(query, "⏳ البوت مشغول شوي، اضغط تاني بعد ثانية.", back_menu())
         except: pass
         return
     try:
         await dispatch(query, context, tg_id)
     except SessionExpiredError:
-        try: await query.edit_message_text("⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان، مش مشكلة من البوت.\n\nاضغط تحت عشان ترجع تربط حسابك من جديد، بياخد منك 10 ثواني بس 👇", reply_markup=session_expired_kb(), parse_mode="Markdown")
+        try: await show(query, "⚠️ *انتهت جلسة مودل*\n━━━━━━━━━━━━━━━━━\n\nمنصة مودل عملت *تسجيل خروج تلقائي* بعد مدة، هاد اشي طبيعي من الجامعة عشان الأمان، مش مشكلة من البوت.\n\nاضغط تحت عشان ترجع تربط حسابك من جديد، بياخد منك 10 ثواني بس 👇", session_expired_kb())
         except Exception as e: logging.warning(f"session expired edit error: {e}")
     except MoodleError as e:
-        try: await query.edit_message_text(f"⚠️ {e}", reply_markup=back_menu())
+        try: await show(query, f"⚠️ {e}", back_menu())
         except Exception as e2: logging.warning(f"moodle error edit: {e2}")
     except Exception as e:
         logging.warning(f"button_handler error {tg_id}: {e}")
-        try: await query.edit_message_text("⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", reply_markup=back_menu())
+        try: await show(query, "⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", back_menu())
         except Exception: pass
     finally:
         try: lock.release()
         except: pass
 
+async def download_file(query, context, tg_id, cid, mod_id):
+    user = await asyncio.to_thread(get_user, tg_id)
+    if not user:
+        await show(query, "⚠️ اربط حسابك أولاً.", back_menu()); return
+    mods_cache = context.user_data.get(f"mods_{cid}", [])
+    if not mods_cache:
+        api_tmp = Moodle(user["token"])
+        try:
+            sections = await asyncio.to_thread(api_tmp.content, cid)
+            for sec in sections:
+                for mod in sec.get("modules", []):
+                    mods_cache.append({**mod, "section": sec.get("name","")})
+            context.user_data[f"mods_{cid}"]=mods_cache
+        except SessionExpiredError: raise
+    mod = next((m for m in mods_cache if m.get("id")==mod_id), None)
+    if not mod or not mod.get("url"):
+        await show(query, "⚠️ ما لقيت رابط الملف.", back_menu()); return
+    await show(query, "⏳ *جاري تنزيل الملف...*\n\nاستنى شوي، حسب حجم الملف.", None)
+    try:
+        s = make_session(user["token"])
+        dl_url = mod.get("fileurl") or mod.get("url")
+        r = await asyncio.to_thread(lambda: s.get(dl_url, timeout=60, allow_redirects=True))
+        ct = r.headers.get("content-type","").lower()
+        if "text/html" in ct or len(r.content) < 500:
+            r2 = await asyncio.to_thread(lambda: s.get(mod["url"], timeout=60, allow_redirects=True))
+            if len(r2.content) > len(r.content):
+                r = r2; ct = r2.headers.get("content-type","").lower()
+        if "login" in r.url or ("text/html" in ct and len(r.content) < 2000):
+            raise SessionExpiredError("انتهت الجلسة.")
+        filename = mod.get("filename") or mod.get("name","file")
+        filename = re.sub(r'[\\/*?:"<>|]', '', str(filename))[:80].strip()
+        if not filename: filename = "file"
+        if "." not in filename:
+            if "pdf" in ct: filename += ".pdf"
+            elif "word" in ct: filename += ".docx"
+            elif "powerpoint" in ct or "presentation" in ct: filename += ".pptx"
+            elif "excel" in ct or "spreadsheet" in ct: filename += ".xlsx"
+            elif "zip" in ct: filename += ".zip"
+            else: filename += ".pdf"
+        if len(r.content) > 48*1024*1024:
+            await context.bot.send_message(chat_id=tg_id, text=f"⚠️ الملف كبير كتير ({len(r.content)//1024//1024}MB)، تليجرام ما بيقبل أكتر من 50MB.\n\nافتحه من المتصفح.", reply_markup=K([[B("🌐 فتح من المتصفح", url=mod["url"])], back_button()]))
+            return
+        await context.bot.send_document(chat_id=tg_id, document=r.content, filename=filename, caption=f"📄 *{escape_md(mod.get('name',''))}*\n\n📁 {escape_md(mod.get('section',''))}\n\n📅 وقت النزول: {format_date(mod.get('timemodified'))}", parse_mode="Markdown")
+        await context.bot.send_message(chat_id=tg_id, text=f"✅ *تم تنزيل الملف*\n\n📄 {escape_md(mod.get('name',''))}\n\nبعتلك اياه فوق 👆", reply_markup=K([[B("↩ العودة", callback_data=f"file_{cid}_{mod_id}")], back_button()]), parse_mode="Markdown")
+    except SessionExpiredError:
+        raise
+    except Exception as e:
+        logging.warning(f"download error: {e}")
+        await context.bot.send_message(chat_id=tg_id, text="⚠️ ما قدرت أنزل الملف، ممكن حجمه كبير أو الرابط خربان.\n\nجرب افتحه من الرابط مباشرة.", reply_markup=K([[B("🌐 فتح من المتصفح", url=mod["url"])], back_button()]))
+
 async def dispatch(query, context, tg_id):
     data=query.data; user=await asyncio.to_thread(get_user, tg_id)
     if data=="home":
         context.user_data.pop("step",None); context.user_data.pop("prompt_id",None)
-        text,kb=main_menu(user); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        text,kb=main_menu(user); await show(query, text, kb); return
     if data=="cancel_link":
-        context.user_data.clear(); text,kb=main_menu(user); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        context.user_data.clear(); text,kb=main_menu(user); await show(query, text, kb); return
     if data=="help":
-        await query.edit_message_text("❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n⚠️ بعد ما تبعت كلمة السر، احذفها بايدك من الشات، لأن البوت ما بيقدر يحذف رسائلك.\n\n🔒 نصيحة: غير كلمة السر بعد الربط من موقع الجامعة.\n\nℹ️ *ملاحظة:* مودل بيعمل تسجيل خروج تلقائي بعد مدة، فاذا طلب منك تربط من جديد، هاد طبيعي.", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()]), parse_mode="Markdown"); return
+        await show(query, "❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n⚠️ بعد ما تبعت كلمة السر، احذفها بايدك من الشات، لأن البوت ما بيقدر يحذف رسائلك.\n\n🔒 نصيحة: غير كلمة السر بعد الربط من موقع الجامعة.\n\nℹ️ *ملاحظة:* مودل بيعمل تسجيل خروج تلقائي بعد مدة، فاذا طلب منك تربط من جديد، هاد طبيعي.", K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()])); return
     if data=="link":
         if user:
-            await query.edit_message_text("✅ حسابك مرتبط بالفعل.\n\nاذا مودل سجل خروجك، اضغط *إعادة ربط الحساب*.", reply_markup=K([[B("🔄 إعادة ربط الحساب", callback_data="relink")], back_button()]), parse_mode="Markdown"); return
+            await show(query, "✅ حسابك مرتبط بالفعل.\n\nاذا مودل سجل خروجك، اضغط *إعادة ربط الحساب*.", K([[B("🔄 إعادة ربط الحساب", callback_data="relink")], back_button()])); return
         context.user_data["step"]="wait_username"
         context.user_data["prompt_id"]=query.message.message_id
-        await query.edit_message_text("🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", reply_markup=cancel_kb(), parse_mode="Markdown"); return
+        await show(query, "🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", cancel_kb()); return
     if data=="relink":
         context.user_data["step"]="wait_username"
         context.user_data["prompt_id"]=query.message.message_id
-        await query.edit_message_text("🔄 *إعادة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\nℹ️ *ليش طلبت منك تربط من جديد؟*\n\nمنصة مودل بتعمل *تسجيل خروج تلقائي* بعد مدة من التسجيل، عشان الأمان.\nهاد اشي طبيعي من الجامعة، مش مشكلة من البوت.\n\nكل ما تخلص الجلسة، رح نطلب منك تربط من جديد، وبتضل بياناتك محفوظة.\n\nابعت *الرقم الجامعي* تبعك 👇", reply_markup=cancel_kb(), parse_mode="Markdown"); return
+        await show(query, "🔄 *إعادة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\nℹ️ *ليش طلبت منك تربط من جديد؟*\n\nمنصة مودل بتعمل *تسجيل خروج تلقائي* بعد مدة من التسجيل، عشان الأمان.\nهاد اشي طبيعي من الجامعة، مش مشكلة من البوت.\n\nكل ما تخلص الجلسة، رح نطلب منك تربط من جديد، وبتضل بياناتك محفوظة.\n\nابعت *الرقم الجامعي* تبعك 👇", cancel_kb()); return
     if not user:
-        text,kb=main_menu(None); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        text,kb=main_menu(None); await show(query, text, kb); return
     if data=="unlink":
-        await query.edit_message_text("⚠️ *تأكيد فك الربط*\n━━━━━━━━━━━━━━━━━\n\nهل أنت متأكد أنك تريد فك ربط حسابك؟\n\nسيتم حذف بيانات الربط.", reply_markup=K([[B("✅ نعم، فك الربط", callback_data="confirm_unlink")],[B("❌ إلغاء", callback_data="home")]]), parse_mode="Markdown"); return
+        await show(query, "⚠️ *تأكيد فك الربط*\n━━━━━━━━━━━━━━━━━\n\nهل أنت متأكد أنك تريد فك ربط حسابك؟\n\nسيتم حذف بيانات الربط.", K([[B("✅ نعم، فك الربط", callback_data="confirm_unlink")],[B("❌ إلغاء", callback_data="home")]])); return
     if data=="confirm_unlink":
         await asyncio.to_thread(unlink_user, tg_id); context.user_data.clear()
-        await query.edit_message_text("✅ *تم فك الربط بنجاح.*", parse_mode="Markdown")
-        await asyncio.sleep(2)
+        await context.bot.send_message(chat_id=tg_id, text="✅ *تم فك الربط بنجاح.*", parse_mode="Markdown")
+        await asyncio.sleep(1)
         text,kb=main_menu(None)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown")
+        await context.bot.send_message(chat_id=tg_id, text=text, reply_markup=kb, parse_mode="Markdown")
         return
     if data in ("settings","notify_on","notify_off"):
         if data!="settings":
@@ -625,12 +691,17 @@ async def dispatch(query, context, tg_id):
             for n in last:
                 d = format_date(n["created_at"])
                 text += f"• *{escape_md(n['title'])}*\n  {escape_md(n['body'])[:120]}\n  📅 {d}\n\n"
-        await query.edit_message_text(text[:4000], reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
+        await show(query, text[:4000], K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()])); return
     api=Moodle(user["token"]); uid=user["moodle_id"]; page=0; refresh=True
     if data.startswith("p:"):
         _,kind,num=data.split(":"); page=int(num); refresh=False
     elif data.startswith("r:"): kind=data[2:]
     else: kind=data
+
+    if data.startswith("dl_"):
+        _, cid_str, mod_id_str = data.split("_")
+        await download_file(query, context, tg_id, int(cid_str), int(mod_id_str))
+        return
 
     if data.startswith("file_"):
         try:
@@ -653,12 +724,16 @@ async def dispatch(query, context, tg_id):
                 text = f"{icon} *تفاصيل*\n━━━━━━━━━━━━━━━━━\n\n📌 *الاسم:* {name}\n\n📁 *القسم:* {sec}\n\n*النوع:* {icon} {typ}\n\n"
                 if mod.get("timemodified"):
                     text += f"📅 *وقت النزول:*\n{format_date(mod.get('timemodified'))}\n\n"
+                else:
+                    text += f"📅 *وقت النزول:*\nغير معروف\n\n"
                 if desc: text += f"📝 *الوصف:*\n{desc}\n\n"
                 if get_mod_type(mod)=="video": text += f"🎥 *يوجد فيديو توضيحي لهذا المحتوى*\n\n"
                 text += f"{extra}\n\n🔗 *الرابط:*\n{escape_md(url)}"
                 btns=[]
                 if safe_url(url): btns.append([B(f"{icon} فتح {typ}", url=url)])
                 if get_mod_type(mod)=="video": btns.append([B("🎥 فتح الفيديو التوضيحي", url=url)])
+                if get_mod_type(mod) in ("pdf","file","lecture","video","folder"):
+                    btns.append([B("⬇️ تنزيل الملف", callback_data=f"dl_{cid}_{mod.get('id')}")])
                 if last_type=="files": btns.append([B("↩ العودة للملفات", callback_data=f"files_{cid}")])
                 elif last_type=="lect": btns.append([B("↩ العودة للمحاضرات", callback_data=f"lect_{cid}")])
                 elif last_type=="videos": btns.append([B("↩ العودة للفيديوهات", callback_data=f"videos_{cid}")])
@@ -666,27 +741,26 @@ async def dispatch(query, context, tg_id):
                 elif last_type=="assign_course": btns.append([B("↩ العودة لواجبات المادة", callback_data=f"assign_course_{cid}")])
                 else: btns.append([B("↩ العودة", callback_data=f"c_{cid}")])
                 btns.append(back_button())
-                await query.edit_message_text(text, reply_markup=K(btns), parse_mode="Markdown")
+                await show(query, text, K(btns))
                 return
         except SessionExpiredError: raise
         except Exception as e:
             logging.warning(f"file detail error {data}: {e}")
-            await query.edit_message_text("⚠️ تعذر فتح تفاصيل الملف.", reply_markup=back_menu())
+            await show(query, "⚠️ تعذر فتح تفاصيل الملف.", back_menu())
             return
 
     if data=="quizzes":
         courses = await asyncio.to_thread(api.courses, uid)
         def fmt(c): return (f"*{escape_md(item_name(c))}*\n   اضغط لعرض اختبارات المادة", B(escape_md(item_name(c))[:50], callback_data=f"qcourse_{c['id']}"))
         text,kb=paginate(courses, page, "quizzes", "⏱ اختباراتي - اختر المادة", fmt)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await show(query, text, kb); return
     if data.startswith("qcourse_"):
         qcid=int(data.replace("qcourse_",""))
         courses = await asyncio.to_thread(api.courses, uid)
         cname = next((c.get("fullname","مادة") for c in courses if c["id"]==qcid), "مادة")
         quizzes = await asyncio.to_thread(api.quizzes_for_course, qcid)
         if not quizzes:
-            await query.edit_message_text(f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", reply_markup=K([[B("↩ العودة للمادة", callback_data=f"c_{qcid}")],[B("↩ العودة لاختباراتي", callback_data="quizzes")], back_button()]), parse_mode="Markdown")
-            return
+            await show(query, f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", K([[B("↩ العودة للمادة", callback_data=f"c_{qcid}")],[B("↩ العودة لاختباراتي", callback_data="quizzes")], back_button()])); return
         text=f"⏱ *اختبارات المادة* ({len(quizzes)})\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\n"
         btns=[]
         for i,q in enumerate(quizzes,1):
@@ -696,9 +770,9 @@ async def dispatch(query, context, tg_id):
         btns.append([B("↩ العودة للمادة", callback_data=f"c_{qcid}")])
         btns.append([B("↩ العودة لاختباراتي", callback_data="quizzes")])
         btns.append(back_button())
-        await query.edit_message_text(text[:4000], reply_markup=K(btns), parse_mode="Markdown"); return
+        await show(query, text[:4000], K(btns)); return
 
-    await query.edit_message_text("⏳ جاري جلب البيانات من Moodle...")
+    await show(query, "⏳ جاري جلب البيانات من Moodle...", None)
     cache=context.user_data.setdefault("cache", {})
     if len(cache)>32: cache.clear()
     async def load(key, fn):
@@ -718,6 +792,7 @@ async def dispatch(query, context, tg_id):
         courses=await load("courses", lambda: api.courses(uid))
         def fmt(c): return (f"*{escape_md(item_name(c))}*", B(escape_md(item_name(c))[:50], callback_data=f"c_{c['id']}"))
         text,kb=paginate(courses, page, kind, "📚 موادي", fmt)
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("c_"):
         cid=int(kind[2:])
         courses=await asyncio.to_thread(api.courses, uid)
@@ -733,7 +808,7 @@ async def dispatch(query, context, tg_id):
         announces=[m for m in mods if is_announcement_mod(m)]
         text=f"📚 *{cname}*\n━━━━━━━━━━━━━━━━━\n\n*اختر ما تريد عرضه:*\n\n📄 *الملفات* ({len(files)})\nملفات PDF و وورد وباور بوينت\n\n🎥 *المحاضرات* ({len(lects)})\nصفحات شرح وروابط وفيديوهات\n\n📢 *الإعلانات* ({len(announces)})\nإعلانات ومنشورات الدكتور\n\n📝 *واجبات المادة* ({len(assigns)})\nواجبات هاي المادة بس\n\n⏱ *اختبارات المادة* ({len(quizzes)})\nاختبارات هاي المادة بس\n\n🎬 *الفيديوهات* ({len(videos)})\nفيديوهات توضيحية بس"
         kb=K([[B(f"📄 الملفات ({len(files)})", callback_data=f"files_{cid}")],[B(f"🎥 المحاضرات ({len(lects)})", callback_data=f"lect_{cid}")],[B(f"📢 الإعلانات ({len(announces)})", callback_data=f"announce_{cid}")],[B(f"📝 واجبات المادة ({len(assigns)})", callback_data=f"assign_course_{cid}")],[B(f"⏱ اختبارات المادة ({len(quizzes)})", callback_data=f"qcourse_{cid}")],[B(f"🎬 الفيديوهات ({len(videos)})", callback_data=f"videos_{cid}")],[B("↩ العودة لموادي", callback_data="courses")], back_button()])
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text, reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("announce_"):
         cid=int(kind.replace("announce_","")); context.user_data[f"last_type_{cid}"]="announce"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=get_mods(sections)
@@ -754,7 +829,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:announce_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:announce_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("assign_course_"):
         cid=int(kind.replace("assign_course_","")); context.user_data[f"last_type_{cid}"]="assign_course"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=get_mods(sections)
@@ -771,7 +846,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:assign_course_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:assign_course_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("videos_"):
         cid=int(kind.replace("videos_","")); context.user_data[f"last_type_{cid}"]="videos"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=get_mods(sections)
@@ -788,7 +863,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:videos_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:videos_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("files_"):
         cid=int(kind.replace("files_","")); context.user_data[f"last_type_{cid}"]="files"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=get_mods(sections)
@@ -806,7 +881,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:files_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:files_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("lect_"):
         cid=int(kind.replace("lect_","")); context.user_data[f"last_type_{cid}"]="lect"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=get_mods(sections)
@@ -826,7 +901,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:lect_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:lect_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind=="assign":
         assigns=await load(kind, lambda: api.assignments(uid)); assigns=sorted(assigns, key=lambda x: (x.get("duedate") or 10**12)); context.user_data["assigns_cache"]=assigns
         def fmt(item):
@@ -835,6 +910,7 @@ async def dispatch(query, context, tg_id):
             line=f"*{escape_md(item_name(item))}*\n   📚 *المادة:* {escape_md(item['course_name'])}\n   📅 *موعد التسليم:* {format_date(d)}\n   📊 *حالة التسليم:* {st}"
             return line, B("📋 "+escape_md(item_name(item))[:42], callback_data=f"a_{item['id']}")
         text,kb=paginate(assigns, page, kind, "📝 واجباتي", fmt)
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("a_"):
         aid=int(kind[2:]); assigns=context.user_data.get("assigns_cache") or await asyncio.to_thread(api.assignments, uid); item=next((a for a in assigns if a["id"]==aid),None)
         if not item:
@@ -852,20 +928,21 @@ async def dispatch(query, context, tg_id):
         if item.get("cmid"): btns.append([B("🌐 فتح الواجب", url=f"{MOODLE}/mod/assign/view.php?id={int(item['cmid'])}")])
         if item.get("course"): btns.append([B("↩ العودة لواجبات المادة", callback_data=f"assign_course_{item['course']}")])
         btns.append([B("↩ العودة للواجبات", callback_data="assign")]); btns.append(back_button()); kb=K(btns)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await show(query, text, kb); return
     elif kind=="calendar":
         events,errors=await load(kind, lambda: get_events(api, uid)); events=[e for e in events if e["deadline"]>=time.time()]
         def fmt(item): return (f"*{escape_md(item['type'])}:* {escape_md(item['name'])}\n   📚 *المادة:* {escape_md(item['course'])}\n   📅 *الموعد:* {format_date(item['deadline'])}", None)
         text,kb=paginate(events, page, kind, "📅 المواعيد القادمة", fmt)
         if errors: text+="\n⚠️ تعذر جلب: "+"، ".join(errors)
-    else: text,kb=main_menu(user)
-    await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown")
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+    else:
+        text,kb=main_menu(user)
+        await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown"); return
 
 async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
     subs=await asyncio.to_thread(get_subscribers)
     for tg_id in subs:
         try:
-            # بدون قفل هون، عشان ما يعلق أزرار المستخدم
             user=await asyncio.to_thread(get_user, tg_id)
             if not user or not user["notifications"]: continue
             api=Moodle(user["token"]); uid=user["moodle_id"]
@@ -908,7 +985,9 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                                 already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
                                 if not already:
                                     upload_time = mod.get("timemodified", 0)
-                                    if upload_time and upload_time < time.time() - 172800:
+                                    # اذا ما في وقت حقيقي، أو الوقت قديم أكتر من يومين، ما تبعت
+                                    # وما نكذب ونقول اليوم
+                                    if not upload_time or upload_time < time.time() - 172800:
                                         await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
                                         continue
                                     if is_first_run:
@@ -916,9 +995,9 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                                         continue
                                     sent_this_run.add(key)
                                     now_text = datetime.now(TZ).strftime("%d/%m/%Y - %I:%M %p").replace("AM","ص").replace("PM","م")
-                                    upload_text = format_date(upload_time) if upload_time else now_text
+                                    upload_text = format_date(upload_time)
                                     icon, typ, _ = get_mod_info(mod)
-                                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *{typ} جديد نزل*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n{icon} *{typ}:* {escape_md(mod.get('name',''))}\n\n📅 *وقت النزول:*\n{upload_text}\n\n🕐 *وصلتك الساعة:*\n{now_text}", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
+                                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *{typ} جديد نزل*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n{icon} *{typ}:* {escape_md(mod.get('name',''))}\n\n📅 *وقت النزول الحقيقي:*\n{upload_text}\n\n🕐 *وصلتك الساعة:*\n{now_text}", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
                                     await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
                                     await asyncio.to_thread(save_notification, tg_id, f"{typ} جديد نزل", f"{c.get('fullname','مادة')} - {mod.get('name','')}")
                     except SessionExpiredError: raise
