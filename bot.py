@@ -443,13 +443,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        # حذف رسالتك انت بس، مع انيميشن - رسالة البوت ما بتنحذف
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.0)
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل", cancel_kb())
         if not ok:
             msg=await update.message.reply_text("🔗 *ربط حسابي*\n\nهلأ ابعت *كلمة السر*.", reply_markup=cancel_kb(), parse_mode="Markdown")
@@ -458,13 +457,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
         msg_id = update.message.message_id
-        # حذف رسالتك انت بس، مع انيميشن - رسالة البوت ما بتنحذف
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.0)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
             cookie, uid, fullname = await asyncio.to_thread(Moodle.login_with_password, username, password)
@@ -492,8 +490,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("استخدم البوت في محادثة خاصة.", show_alert=True); return
     await query.answer()
     tg_id=update.effective_user.id
-    # ما بنحذف رسالة البوت، بنعدلها بس - عشان ما يبين انيميشن على رسالة البوت
-    # الانيميشن بس على رسالتك انت
     async with user_lock(tg_id):
         try: await dispatch(query, context, tg_id)
         except MoodleError as e:
