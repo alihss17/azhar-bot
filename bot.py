@@ -143,7 +143,10 @@ class Moodle:
         cookie_str = "; ".join([f"{k}={v}" for k,v in s.cookies.get_dict().items()])
         return cookie_str, uid, fullname
     def _check_session(self, html_text):
-        if "login/index.php" in html_text or 'name="username"' in html_text:
+        # إصلاح: لازم يكون فيه فورم دخول كامل، مش بس رابط login
+        if 'name="username"' in html_text and 'name="password"' in html_text and 'logintoken' in html_text:
+            raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+        if "You are not logged in" in html_text and 'name="username"' in html_text:
             raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
     def get_sesskey(self):
         if self._sesskey and time.time() - self._sesskey_time < 600:
@@ -153,7 +156,10 @@ class Moodle:
         self._check_session(r.text)
         m = re.search(r'"sesskey":"([^"]+)"', r.text)
         if not m:
-            raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+            # لو ما لقينا sesskey بس ما فيه فورم دخول، يعني الصفحة مش كاملة، جرب مرة تانية مش انتهاء جلسة
+            if 'name="username"' in r.text:
+                raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+            raise MoodleError("تعذر جلب البيانات من مودل، حاول تاني.")
         self._sesskey = m.group(1); self._sesskey_time = time.time()
         return self._sesskey
     def ajax(self, function, **params):
@@ -161,11 +167,16 @@ class Moodle:
         s = make_session(self.cookie)
         payload = [{"index":0,"methodname":function,"args":params}]
         r = s.post(f"{MOODLE}/lib/ajax/service.php?sesskey={sesskey}&info={function}", json=payload, timeout=25)
-        if "login" in r.url: raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+        if "/login/index.php" in r.url: raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
         try: j = r.json()
         except: raise MoodleError("تعذر جلب البيانات من مودل.")
         if not j or "data" not in j[0]:
-            if j and j[0].get("error"): raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+            if j and j[0].get("error"):
+                # لو الخطأ auth، معناه جلسة، غير هيك خطأ عادي
+                err = str(j[0].get("error","")).lower()
+                if "auth" in err or "login" in err or "session" in err:
+                    raise SessionExpiredError("انتهت الجلسة، فك الربط واربط من جديد.")
+                raise MoodleError("تعذر جلب البيانات من مودل.")
             raise MoodleError("ajax_fail")
         return j[0]["data"]
     def courses(self, uid):
