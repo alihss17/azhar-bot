@@ -349,34 +349,30 @@ def safe_url(url):
     p=urlsplit(url); return (p.scheme=="https" and p.hostname==urlsplit(MOODLE).hostname and not p.username and not p.password)
 def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
 
-def is_lecture_mod(mod):
-    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
+def is_pdf_mod(mod):
     filename = (mod.get("filename","") or "").lower()
     name = (mod.get("name","") or "").lower()
     mimetype = (mod.get("mimetype","") or "").lower()
-    desc = (mod.get("description","") or "").lower()
-    video_exts = (".mp4",".mov",".mkv",".webm",".avi",".m4v",".mp3",".wav",".ogg")
-    if filename.endswith(video_exts): return True
-    if name.endswith(video_exts): return True
-    if "video" in mimetype or "audio" in mimetype: return True
-    if any(x in url for x in ["youtube","youtu","vimeo","video","mp4",".mov",".webm"]): return True
-    if mn=="page": return True
-    if "youtube" in desc or "youtu" in desc or "vimeo" in desc or "<video" in desc or "mp4" in desc: return True
+    if filename.endswith(".pdf") or name.endswith(".pdf"): return True
+    if "pdf" in mimetype: return True
     return False
 
+def is_lecture_mod(mod):
+    # أي PDF مش محاضرة، بيروح للملفات - الباقي كله محاضرة
+    if is_pdf_mod(mod): return False
+    return True
+
 def is_file_mod(mod):
-    if is_lecture_mod(mod):
-        return False
-    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
-    if mn in ("resource","folder"): return True
-    if mn=="url" and not any(x in url for x in ["youtube","youtu","vimeo","video","mp4"]): return True
+    # بس PDF بيروح للملفات، والـ folder
+    if mod.get("modname","") == "folder": return True
+    if is_pdf_mod(mod): return True
     return False
 
 def main_menu(user):
     if not user:
-        text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n*مساعدك الجامعي لمتابعة منصة مودل*\n*جامعة الأزهر - غزة*\n\nأهلاً فيك، هاد البوت معمول عشان يسهل عليك متابعة جامعتك من غير ما تضل فاتح المودل كل شوي\n\n*شو بيقدر يعملك؟*\n\n📚 *موادي*\nتابع موادك كلها، وافتح أي مادة وشوف:\n   • 📄 الملفات لحال - ملفات PDF و Word و PowerPoint\n   • 🎥 المحاضرات لحال - صفحات الشرح والفيديوهات التوضيحية\n\n📝 *واجباتي*\nتابع كل واجباتك، وشوف موعد التسليم، وحالة التسليم، وكم باقي عليه\n\n⏱ *اختباراتي*\nاختار المادة وشوف اختباراتها، موعد إضافتها، موعد الفتح، موعد الانتهاء، وحالتها\n\n📅 *المواعيد*\nكل المواعيد القادمة بمكان واحد، واجبات واختبارات\n\n🔔 *الإشعارات*\nمفعلة تلقائياً، أول ما الدكتور ينزل محاضرة جديدة أو يقرب موعد واجب، بيوصلك إشعار، وبتضغط عليه بيوديك على نفس المادة\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
+        text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n*مساعدك الجامعي لمتابعة منصة مودل*\n*جامعة الأزهر - غزة*\n\nأهلاً فيك، هاد البوت معمول عشان يسهل عليك متابعة جامعتك من غير ما تضل فاتح المودل كل شوي\n\n*شو بيقدر يعملك؟*\n\n📚 *موادي*\nتابع موادك كلها، وافتح أي مادة وشوف:\n   • 📄 الملفات لحال - ملفات PDF\n   • 🎥 المحاضرات لحال - الباقي كله\n\n📝 *واجباتي*\nتابع كل واجباتك، وشوف موعد التسليم، وحالة التسليم، وكم باقي عليه\n\n⏱ *اختباراتي*\nاختار المادة وشوف اختباراتها، موعد إضافتها، موعد الفتح، موعد الانتهاء، وحالتها\n\n📅 *المواعيد*\nكل المواعيد القادمة بمكان واحد، واجبات واختبارات\n\n🔔 *الإشعارات*\nمفعلة تلقائياً، أول ما الدكتور ينزل محاضرة جديدة أو يقرب موعد واجب، بيوصلك إشعار، وبتضغط عليه بيوديك على نفس المادة\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
         return text, K([[B("🔗 ربط حسابي", callback_data="link")],[B("❓ طريقة الربط", callback_data="help")]])
-    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ *حسابك الجامعي مرتبط بنجاح*\n\n*شو بتقدر تعمل هلقيت؟*\n\n📚 *موادي* - افتح موادك، واختار أي مادة وشوف الملفات لحال والمحاضرات لحال مع الفيديو التوضيحي\n\n📝 *واجباتي* - شوف كل واجباتك من كل المواد، موعد التسليم، وحالة التسليم\n\n⏱ *اختباراتي* - اختار المادة وشوف إذا إلها اختبارات ولا لأ، وموعدها وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة عندك بمكان واحد\n\n🔔 *الإشعارات* - مفعلة عندك، أول ما تنزل محاضرة جديدة بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🌐 *منصة Moodle* - افتح موقع الجامعة مباشرة\n\n🔓 *فك الربط* - إذا بدك تفك حسابك بأي وقت\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
+    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ *حسابك الجامعي مرتبط بنجاح*\n\n*شو بتقدر تعمل هلقيت؟*\n\n📚 *موادي* - افتح موادك، واختار أي مادة وشوف الملفات لحال والمحاضرات لحال\n\n📝 *واجباتي* - شوف كل واجباتك من كل المواد، موعد التسليم، وحالة التسليم\n\n⏱ *اختباراتي* - اختار المادة وشوف إذا إلها اختبارات ولا لأ، وموعدها وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة عندك بمكان واحد\n\n🔔 *الإشعارات* - مفعلة عندك، أول ما تنزل محاضرة جديدة بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🌐 *منصة Moodle* - افتح موقع الجامعة مباشرة\n\n🔓 *فك الربط* - إذا بدك تفك حسابك بأي وقت\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
     return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔓 فك الربط", callback_data="unlink")]])
 
 def paginate(items, page, kind, title, formatter):
@@ -438,8 +434,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        try: await update.message.delete()
-        except: pass
+        # الرقم الجامعي مش ضروري ينحذف، بيضل عادي
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل", cancel_kb())
         if not ok:
             msg=await update.message.reply_text("🔗 *ربط حسابي*\n\nهلأ ابعت *كلمة السر*.", reply_markup=cancel_kb(), parse_mode="Markdown")
@@ -447,9 +442,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
-        try: await update.message.delete()
-        except: pass
-        await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
+        msg_id = update.message.message_id
+        # كلمة السر بس اللي بتنحذف
+        deleted = False
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+            deleted = True
+        except Exception as e:
+            print(f"Delete failed 1: {e}", flush=True)
+            try:
+                await update.message.delete()
+                deleted = True
+            except Exception as e2:
+                print(f"Delete failed 2: {e2}", flush=True)
+                deleted = False
+        if deleted:
+            await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
+        else:
+            await edit_prompt(context, chat_id, prompt_id, "⚠️ *ما قدرت أحذف رسالة كلمة السر تلقائياً*\n\nاضغط عليها مطولاً واحذفها انت، وبعدين رح أكمل الربط.\n\n🔒 للأمان، احذفها من عندك.", None)
+            await asyncio.sleep(2)
         await asyncio.sleep(0.8)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
@@ -462,7 +473,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 uid=int(m.group(1)) if m else 0
             await asyncio.to_thread(save_user_direct, tg_id, uid, fullname, cookie)
             context.user_data.pop("step", None); context.user_data.pop("prompt_id", None)
-            welcome = f"🎓 *أهلاً وسهلاً بك، {escape_md(fullname)}*\n━━━━━━━━━━━━━━━━━\n\n✅ *تم ربط حسابك بنجاح!*\n\n*شو بيقدر يعملك Azhar Plus هلقيت؟*\n\n📚 *موادي* - شوف موادك، وافتح أي مادة وشوف:\n   • 📄 الملفات لحال\n   • 🎥 المحاضرات لحال مع الفيديو التوضيحي\n\n📝 *واجباتي* - شوف كل واجباتك، موعد التسليم، وحالة التسليم، وكم باقي عليه\n\n⏱ *اختباراتي* - اختار المادة وشوف اختباراتها، موعد إضافتها، موعد الفتح، موعد الانتهاء، وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة بمكان واحد\n\n🔔 *الإشعارات* - مفعلة تلقائياً عندك، أول ما الدكتور ينزل محاضرة جديدة أو يقرب موعد واجب، بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🔒 *خصوصيتك:* كلمة السر بتنحذف فوراً بانيميشن الحذف وما بتنحفظ عندنا أبداً\n\n*ماذا تريد أن تتابع اليوم؟* 👇"
+            welcome = f"🎓 *أهلاً وسهلاً بك، {escape_md(fullname)}*\n━━━━━━━━━━━━━━━━━\n\n✅ *تم ربط حسابك بنجاح!*\n\n*شو بيقدر يعملك Azhar Plus هلقيت؟*\n\n📚 *موادي* - شوف موادك، وافتح أي مادة وشوف:\n   • 📄 الملفات لحال - ملفات PDF\n   • 🎥 المحاضرات لحال - الباقي كله\n\n📝 *واجباتي* - شوف كل واجباتك، موعد التسليم، وحالة التسليم، وكم باقي عليه\n\n⏱ *اختباراتي* - اختار المادة وشوف اختباراتها، موعد إضافتها، موعد الفتح، موعد الانتهاء، وحالتها\n\n📅 *المواعيد* - كل المواعيد القادمة بمكان واحد\n\n🔔 *الإشعارات* - مفعلة تلقائياً عندك، أول ما الدكتور ينزل محاضرة جديدة أو يقرب موعد واجب، بيوصلك إشعار وبتضغط عليه بيوديك على نفس المادة\n\n🔒 *خصوصيتك:* كلمة السر بتنحذف فوراً بانيميشن الحذف وما بتنحفظ عندنا أبداً\n\n*ماذا تريد أن تتابع اليوم؟* 👇"
             await edit_prompt(context, chat_id, prompt_id, welcome, main_menu({"fullname":fullname})[1])
         except MoodleError as e:
             password=None; context.user_data["step"]="wait_password"
@@ -553,8 +564,7 @@ async def dispatch(query, context, tg_id):
                 mod = mods_cache[idx] if idx < len(mods_cache) else None
             if mod:
                 name = escape_md(mod.get("name","")); sec = escape_md(mod.get("section","")); modname = mod.get("modname",""); url = mod.get("url",""); desc = escape_md(mod.get("description",""))
-                if modname=="resource": typ="📄 ملف / محاضرة"; extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
-                elif modname in ["url"]: typ="🔗 رابط"; extra="هذا رابط خارجي للمحاضرة."
+                if is_pdf_mod(mod): typ="📄 ملف PDF"; extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
                 elif "video" in str(modname).lower() or "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower(): typ="🎥 فيديو توضيحي"; extra="هذه المحاضرة فيها فيديو توضيحي، اضغط لفتحه."
                 elif modname=="quiz": typ="⏱ اختبار"; extra="هذا اختبار، اضغط لفتحه."
                 elif modname=="assign": typ="📝 واجب"; extra="هذا واجب، اضغط لفتحه."
@@ -562,8 +572,7 @@ async def dispatch(query, context, tg_id):
                 elif modname=="folder": typ="📁 مجلد ملفات"; extra="هذا مجلد فيه عدة ملفات للمحاضرة."
                 elif modname=="page": typ="📖 محاضرة"; extra="هذه محاضرة شرح، اضغط لفتحها."
                 else: typ="📚 محتوى"; extra="اضغط لفتح المحتوى."
-                has_video = is_lecture_mod(mod) and (mod.get("modname")!="page" or "youtube" in url.lower() or "youtu" in url.lower())
-                if mod.get("filename","").lower().endswith((".mp4",".mov",".mkv",".webm",".avi")): has_video=True
+                has_video = "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower()
                 text = f"📄 *تفاصيل المحاضرة*\n━━━━━━━━━━━━━━━━━\n\n📌 *الاسم:* {name}\n\n📁 *القسم:* {sec}\n\n*النوع:* {typ}\n\n"
                 if mod.get("timemodified"):
                     text += f"📅 *وقت نزول المحاضرة:*\n{format_date(mod.get('timemodified'))}\n\n"
@@ -631,8 +640,7 @@ async def dispatch(query, context, tg_id):
                 mods.append({**mod,"section":sec.get("name","")})
         context.user_data[f"mods_{cid}"]=mods
         files=[m for m in mods if is_file_mod(m)]; lects=[m for m in mods if is_lecture_mod(m)]
-        if not lects: lects=[m for m in mods if m.get("modname") in ("page",)]
-        text=f"📚 *{cname}*\n━━━━━━━━━━━━━━━━━\n\n*اختر ما تريد عرضه:*\n\n📄 *الملفات* ({len(files)})\nملفات PDF و Word و PowerPoint والمجلدات\n\n🎥 *المحاضرات* ({len(lects)})\nصفحات الشرح والفيديوهات التوضيحية"
+        text=f"📚 *{cname}*\n━━━━━━━━━━━━━━━━━\n\n*اختر ما تريد عرضه:*\n\n📄 *الملفات* ({len(files)})\nملفات PDF فقط\n\n🎥 *المحاضرات* ({len(lects)})\nالباقي كله - فيديوهات، صفحات، باور بوينت، روابط"
         kb=K([[B(f"📄 الملفات ({len(files)})", callback_data=f"files_{cid}")],[B(f"🎥 المحاضرات ({len(lects)})", callback_data=f"lect_{cid}")],[B("↩ العودة لموادي", callback_data="courses")], back_button()])
         await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
     elif kind.startswith("files_"):
@@ -649,7 +657,7 @@ async def dispatch(query, context, tg_id):
         text=f"*📄 الملفات* ({len(files)})\n━━━━━━━━━━━━━━━━━\n\n"; buttons=[]
         for pos, mod in enumerate(rows):
             real_idx=start+pos; name=escape_md(mod.get("name","")); text+=f"{start+pos+1}. 📄 *{name}*\n   📁 {escape_md(mod.get('section',''))}\n\n"; buttons.append([B(f"📄 {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
-        if not rows: text+="لا توجد ملفات لهذه المادة حالياً.\n"
+        if not rows: text+="لا توجد ملفات PDF لهذه المادة حالياً.\n"
         text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
         nav=[]
         if page2>0: nav.append(B("◀ السابق", callback_data=f"p:files_{cid}:{page2-1}"))
@@ -667,15 +675,13 @@ async def dispatch(query, context, tg_id):
                 mods.append({**mod,"section":sec.get("name","")})
         context.user_data[f"mods_{cid}"]=mods
         lects=[m for m in mods if is_lecture_mod(m)]
-        if not lects: lects=[m for m in mods if m.get("modname") in ("page",)]
         context.user_data[f"mods_lect_{cid}"]=lects
         max_page=max(0,(len(lects)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=lects[start:start+PAGE_SIZE]
         text=f"*🎥 المحاضرات* ({len(lects)})\n━━━━━━━━━━━━━━━━━\n\n"; buttons=[]
         for pos, mod in enumerate(rows):
-            real_idx=start+pos; name=escape_md(mod.get("name","")); url=(mod.get("url","") or "").lower(); has_vid = is_lecture_mod(mod); icon="🎥" if has_vid else "📖"; text+=f"{start+pos+1}. {icon} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n"
+            real_idx=start+pos; name=escape_md(mod.get("name","")); url=(mod.get("url","") or "").lower(); has_vid = "youtube" in url or "youtu" in url or "vimeo" in url or "video" in url; icon="🎥" if has_vid else "📖"; text+=f"{start+pos+1}. {icon} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n"
             if mod.get("timemodified"): text+=f"   📅 {format_date(mod.get('timemodified'))}\n"
-            if has_vid and mod.get("modname")!="page": text+=f"   🎥 *فيديو*\n"
-            elif has_vid: text+=f"   🎥 *يوجد فيديو توضيحي*\n"
+            if has_vid: text+=f"   🎥 *يوجد فيديو توضيحي*\n"
             text+=f"\n"; buttons.append([B(f"{icon} {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
         if not rows: text+="لا توجد محاضرات لهذه المادة حالياً.\n"
         text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
