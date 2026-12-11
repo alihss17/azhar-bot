@@ -424,6 +424,9 @@ async def edit_prompt(context, chat_id, prompt_id, text, kb=None):
             except: pass
     return False
 
+async def send_new(context, tg_id, text, kb=None):
+    await context.bot.send_message(chat_id=tg_id, text=text[:4000], reply_markup=kb, parse_mode="Markdown")
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tg_id=update.effective_user.id
     chat_id=update.message.chat_id
@@ -432,13 +435,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.3)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.5)
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل", cancel_kb())
         if not ok:
             msg=await update.message.reply_text("🔗 *ربط حسابي*\n\nهلأ ابعت *كلمة السر*.", reply_markup=cancel_kb(), parse_mode="Markdown")
@@ -447,13 +450,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
         msg_id = update.message.message_id
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.3)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.5)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
             cookie, uid, fullname = await asyncio.to_thread(Moodle.login_with_password, username, password)
@@ -481,37 +484,40 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("استخدم البوت في محادثة خاصة.", show_alert=True); return
     await query.answer()
     tg_id=update.effective_user.id
+    try: await query.message.delete()
+    except: pass
     async with user_lock(tg_id):
         try: await dispatch(query, context, tg_id)
-        except MoodleError as e: await query.edit_message_text(f"⚠️ {e}", reply_markup=back_menu())
+        except MoodleError as e: await send_new(context, tg_id, f"⚠️ {e}", back_menu())
         except Exception:
-            try: await query.edit_message_text("⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", reply_markup=back_menu())
+            try: await send_new(context, tg_id, "⚠️ حدث خطأ غير متوقع.\nحاول مرة أخرى.", back_menu())
             except: pass
 
 async def dispatch(query, context, tg_id):
     data=query.data; user=await asyncio.to_thread(get_user, tg_id)
     if data=="home":
         context.user_data.pop("step",None); context.user_data.pop("prompt_id",None)
-        text,kb=main_menu(user); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        text,kb=main_menu(user); await send_new(context, tg_id, text, kb); return
     if data=="cancel_link":
-        context.user_data.clear(); text,kb=main_menu(user); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        context.user_data.clear(); text,kb=main_menu(user); await send_new(context, tg_id, text, kb); return
     if data=="help":
-        await query.edit_message_text("❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n🔒 كلمة السر بتنحذف فوراً بانيميشن الحذف.", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()]), parse_mode="Markdown"); return
+        await send_new(context, tg_id, "❓ *طريقة ربط الحساب*\n━━━━━━━━━━━━━━━━━\n\n1️⃣ اضغط *ربط حسابي*\n2️⃣ ابعت *الرقم الجامعي*\n3️⃣ ابعت *كلمة السر*\n\n🔒 كلمة السر بتنحذف فوراً بانيميشن الحذف.", K([[B("🌐 فتح Moodle", url=MOODLE)], back_button()])); return
     if data=="link":
-        if user: await query.edit_message_text("✅ حسابك مرتبط بالفعل.", reply_markup=back_menu()); return
+        if user: await send_new(context, tg_id, "✅ حسابك مرتبط بالفعل.", back_menu()); return
         context.user_data["step"]="wait_username"
-        context.user_data["prompt_id"]=query.message.message_id
-        await query.edit_message_text("🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", reply_markup=cancel_kb(), parse_mode="Markdown"); return
+        msg = await context.bot.send_message(chat_id=tg_id, text="🔗 *ربط حسابي*\n\nابعت *الرقم الجامعي* تبعك", reply_markup=cancel_kb(), parse_mode="Markdown")
+        context.user_data["prompt_id"]=msg.message_id
+        return
     if not user:
-        text,kb=main_menu(None); await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        text,kb=main_menu(None); await send_new(context, tg_id, text, kb); return
     if data=="unlink":
-        await query.edit_message_text("⚠️ *تأكيد فك الربط*\n━━━━━━━━━━━━━━━━━\n\nهل أنت متأكد أنك تريد فك ربط حسابك؟\n\nسيتم حذف بيانات الربط.", reply_markup=K([[B("✅ نعم، فك الربط", callback_data="confirm_unlink")],[B("❌ إلغاء", callback_data="home")]]), parse_mode="Markdown"); return
+        await send_new(context, tg_id, "⚠️ *تأكيد فك الربط*\n━━━━━━━━━━━━━━━━━\n\nهل أنت متأكد أنك تريد فك ربط حسابك؟\n\nسيتم حذف بيانات الربط.", K([[B("✅ نعم، فك الربط", callback_data="confirm_unlink")],[B("❌ إلغاء", callback_data="home")]])); return
     if data=="confirm_unlink":
         await asyncio.to_thread(unlink_user, tg_id); context.user_data.clear()
-        await query.edit_message_text("✅ *تم فك الربط بنجاح.*", parse_mode="Markdown")
+        await send_new(context, tg_id, "✅ *تم فك الربط بنجاح.*", None)
         await asyncio.sleep(2)
         text,kb=main_menu(None)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown")
+        await send_new(context, tg_id, text, kb)
         return
     if data in ("settings","notify_on","notify_off"):
         if data!="settings":
@@ -525,7 +531,7 @@ async def dispatch(query, context, tg_id):
             for n in last:
                 d = format_date(n["created_at"])
                 text += f"• *{escape_md(n['title'])}*\n  {escape_md(n['body'])[:120]}\n  📅 {d}\n\n"
-        await query.edit_message_text(text[:4000], reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()])); return
     api=Moodle(user["token"]); uid=user["moodle_id"]; page=0; refresh=True
     if data.startswith("p:"):
         _,kind,num=data.split(":"); page=int(num); refresh=False
@@ -578,24 +584,24 @@ async def dispatch(query, context, tg_id):
                 elif last_type=="lect": btns.append([B("↩ العودة للمحاضرات", callback_data=f"lect_{cid}")])
                 else: btns.append([B("↩ العودة", callback_data=f"c_{cid}")])
                 btns.append(back_button())
-                await query.edit_message_text(text, reply_markup=K(btns), parse_mode="Markdown")
+                await send_new(context, tg_id, text, K(btns))
                 return
         except:
-            await query.edit_message_text("⚠️ تعذر فتح تفاصيل الملف.", reply_markup=back_menu())
+            await send_new(context, tg_id, "⚠️ تعذر فتح تفاصيل الملف.", back_menu())
             return
 
     if data=="quizzes":
         courses = await asyncio.to_thread(api.courses, uid)
         def fmt(c): return (f"*{escape_md(item_name(c))}*\n   اضغط لعرض اختبارات المادة", B(escape_md(item_name(c))[:50], callback_data=f"qcourse_{c['id']}"))
         text,kb=paginate(courses, page, "quizzes", "⏱ اختباراتي - اختر المادة", fmt)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, kb); return
     if data.startswith("qcourse_"):
         qcid=int(data.replace("qcourse_",""))
         courses = await asyncio.to_thread(api.courses, uid)
         cname = next((c.get("fullname","مادة") for c in courses if c["id"]==qcid), "مادة")
         quizzes = await asyncio.to_thread(api.quizzes_for_course, qcid)
         if not quizzes:
-            await query.edit_message_text(f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", reply_markup=K([[B("↩ العودة للمواد", callback_data="quizzes")], back_button()]), parse_mode="Markdown")
+            await send_new(context, tg_id, f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", K([[B("↩ العودة للمواد", callback_data="quizzes")], back_button()]))
             return
         text=f"⏱ *اختبارات المادة* ({len(quizzes)})\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\n"
         btns=[]
@@ -605,9 +611,9 @@ async def dispatch(query, context, tg_id):
             text+=f"{i}. *{qname}*\n   📅 *موعد الإضافة:* {format_date(added)}\n   🟢 *الفتح:* {format_date(q.get('timeopen'))}\n   🔴 *الانتهاء:* {format_date(q.get('timeclose'))}\n   *الحالة:* {st_txt}\n\n"
             if q.get("coursemodule"): btns.append([B(f"⏱ {escape_md(q.get('name',''))[:45]}", url=f"{MOODLE}/mod/quiz/view.php?id={int(q['coursemodule'])}")])
         btns.append([B("↩ العودة للمواد", callback_data="quizzes")]); btns.append(back_button())
-        await query.edit_message_text(text[:4000], reply_markup=K(btns), parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, K(btns)); return
 
-    await query.edit_message_text("⏳ جاري جلب البيانات من Moodle...")
+    await send_new(context, tg_id, "⏳ جاري جلب البيانات من Moodle...", None)
     cache=context.user_data.setdefault("cache", {})
     if len(cache)>32: cache.clear()
     async def load(key, fn):
@@ -634,7 +640,7 @@ async def dispatch(query, context, tg_id):
         files=[m for m in mods if is_file_mod(m)]; lects=[m for m in mods if is_lecture_mod(m)]
         text=f"📚 *{cname}*\n━━━━━━━━━━━━━━━━━\n\n*اختر ما تريد عرضه:*\n\n📄 *الملفات* ({len(files)})\nملفات PDF فقط\n\n🎥 *المحاضرات* ({len(lects)})\nالباقي كله - فيديوهات، صفحات، باور بوينت، روابط"
         kb=K([[B(f"📄 الملفات ({len(files)})", callback_data=f"files_{cid}")],[B(f"🎥 المحاضرات ({len(lects)})", callback_data=f"lect_{cid}")],[B("↩ العودة لموادي", callback_data="courses")], back_button()])
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, kb); return
     elif kind.startswith("files_"):
         cid=int(kind.replace("files_","")); context.user_data[f"last_type_{cid}"]="files"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=[]
@@ -656,7 +662,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:files_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:files_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, kb); return
     elif kind.startswith("lect_"):
         cid=int(kind.replace("lect_","")); context.user_data[f"last_type_{cid}"]="lect"
         sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=[]
@@ -682,7 +688,7 @@ async def dispatch(query, context, tg_id):
         if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:lect_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
         buttons.append([B("🔄 تحديث", callback_data=f"r:lect_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
-        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, kb); return
     elif kind=="assign":
         assigns=await load(kind, lambda: api.assignments(uid)); assigns=sorted(assigns, key=lambda x: (x.get("duedate") or 10**12)); context.user_data["assigns_cache"]=assigns
         def fmt(item):
@@ -707,14 +713,14 @@ async def dispatch(query, context, tg_id):
         btns=[]
         if item.get("cmid"): btns.append([B("🌐 فتح الواجب", url=f"{MOODLE}/mod/assign/view.php?id={int(item['cmid'])}")])
         btns.append([B("↩ العودة للواجبات", callback_data="assign")]); btns.append(back_button()); kb=K(btns)
-        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+        await send_new(context, tg_id, text, kb); return
     elif kind=="calendar":
         events,errors=await load(kind, lambda: get_events(api, uid)); events=[e for e in events if e["deadline"]>=time.time()]
         def fmt(item): return (f"*{escape_md(item['type'])}:* {escape_md(item['name'])}\n   📚 *المادة:* {escape_md(item['course'])}\n   📅 *الموعد:* {format_date(item['deadline'])}", None)
         text,kb=paginate(events, page, kind, "📅 المواعيد القادمة", fmt)
         if errors: text+="\n⚠️ تعذر جلب: "+"، ".join(errors)
     else: text,kb=main_menu(user)
-    await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown")
+    await send_new(context, tg_id, text, kb)
 
 async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
     subs=await asyncio.to_thread(get_subscribers)
