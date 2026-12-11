@@ -437,7 +437,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(1.0)
         ok=await edit_prompt(context, chat_id, prompt_id, f"🔗 *ربط حسابي*\n\n*الرقم الجامعي:* `{escape_md(text)}` ✅\n\nهلأ ابعت *كلمة السر* تبعت المودل", cancel_kb())
         if not ok:
             msg=await update.message.reply_text("🔗 *ربط حسابي*\n\nهلأ ابعت *كلمة السر*.", reply_markup=cancel_kb(), parse_mode="Markdown")
@@ -451,9 +451,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             try: await update.message.delete()
             except: pass
-        await asyncio.sleep(0.6)
-        await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(1.0)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
             cookie, uid, fullname = await asyncio.to_thread(Moodle.login_with_password, username, password)
