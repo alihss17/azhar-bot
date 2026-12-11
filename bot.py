@@ -42,10 +42,9 @@ def init_database():
             CREATE TABLE IF NOT EXISTS users (telegram_id INTEGER PRIMARY KEY, moodle_id INTEGER NOT NULL, fullname TEXT NOT NULL, token BLOB NOT NULL, notifications INTEGER DEFAULT 1);
             CREATE TABLE IF NOT EXISTS reminders (telegram_id INTEGER, event_id TEXT, deadline INTEGER, PRIMARY KEY (telegram_id, event_id, deadline));
             CREATE TABLE IF NOT EXISTS seen_lectures (telegram_id INTEGER, course_id INTEGER, module_url TEXT, PRIMARY KEY (telegram_id, course_id, module_url));
+            CREATE TABLE IF NOT EXISTS notifications_history (id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER, title TEXT, body TEXT, created_at INTEGER);
         """)
-        # أي مستخدم قديم كانت إشعاراته مطفية، فعلها له
-        try:
-            conn.execute("UPDATE users SET notifications=1")
+        try: conn.execute("UPDATE users SET notifications=1")
         except: pass
 
 def get_user(tg_id):
@@ -59,12 +58,11 @@ def get_user(tg_id):
 def save_user_direct(tg_id, uid, fullname, cookie):
     with database() as conn:
         conn.execute("DELETE FROM reminders WHERE telegram_id=?", (tg_id,))
-        # الافتراضي = 1 يعني مفعلة
         conn.execute("INSERT OR REPLACE INTO users VALUES (?,?,?,?,1)", (tg_id, uid, fullname, crypto.encrypt(cookie.encode())))
 
 def unlink_user(tg_id):
     with database() as conn:
-        for t in ("users","reminders","seen_lectures"): conn.execute(f"DELETE FROM {t} WHERE telegram_id=?", (tg_id,))
+        for t in ("users","reminders","seen_lectures","notifications_history"): conn.execute(f"DELETE FROM {t} WHERE telegram_id=?", (tg_id,))
 def set_notifications(tg_id, enabled):
     with database() as conn: conn.execute("UPDATE users SET notifications=? WHERE telegram_id=?", (int(enabled), tg_id))
 def get_subscribers():
@@ -77,6 +75,15 @@ def is_lecture_seen(tg_id, course_id, url):
     with database() as conn: return conn.execute("SELECT 1 FROM seen_lectures WHERE telegram_id=? AND course_id=? AND module_url=?", (tg_id, course_id, url)).fetchone() is not None
 def save_lecture_seen(tg_id, course_id, url):
     with database() as conn: conn.execute("INSERT OR IGNORE INTO seen_lectures VALUES (?,?,?)", (tg_id, course_id, url))
+def save_notification(tg_id, title, body):
+    with database() as conn:
+        conn.execute("INSERT INTO notifications_history (telegram_id, title, body, created_at) VALUES (?,?,?,?)", (tg_id, title, body, int(time.time())))
+        # خلي آخر 20 بس
+        conn.execute("DELETE FROM notifications_history WHERE id NOT IN (SELECT id FROM notifications_history WHERE telegram_id=? ORDER BY id DESC LIMIT 20)", (tg_id,))
+def get_last_notifications(tg_id, limit=5):
+    with database() as conn:
+        rows = conn.execute("SELECT * FROM notifications_history WHERE telegram_id=? ORDER BY id DESC LIMIT ?", (tg_id, limit)).fetchall()
+        return [dict(r) for r in rows]
 
 class MoodleError(Exception): pass
 
@@ -91,7 +98,6 @@ def make_session(cookie_str):
 
 def clean_text(t):
     t=html.unescape(t); t=re.sub(r'<[^>]+>','',t); t=t.replace("&nbsp;"," ").strip(); t=re.sub(r'\s+',' ',t); return t
-
 def escape_md(t):
     return str(t or "").replace("*","").replace("_","").replace("[","").replace("]","").replace("`","")
 
@@ -152,8 +158,7 @@ class Moodle:
             for c in data.get("courses", []):
                 if c.get("id")==1: continue
                 courses.append({"id": c["id"], "fullname": clean_text(c.get("fullname","")), "shortname": c.get("shortname",""), "visible": 1})
-            if courses:
-                return courses
+            if courses: return courses
         except: pass
         s = make_session(self.cookie)
         r = s.get(MOODLE + "/my/", timeout=20)
@@ -226,23 +231,17 @@ class Moodle:
                 m3 = re.search(r'duedate[^0-9]{0,20}(\d{10})', txt)
                 if m3: duedate = int(m3.group(1))
             status = "new"
-            if "Submitted for grading" in txt:
-                status = "submitted"
-            elif "Submission status" in txt and "Draft" in txt:
-                status = "draft"
+            if "Submitted for grading" in txt: status = "submitted"
+            elif "Submission status" in txt and "Draft" in txt: status = "draft"
             if "Submission status" in txt:
                 mst = re.search(r'Submission status</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
                 if mst:
                     stxt = clean_text(mst.group(1)).lower()
-                    if "submitted" in stxt or "تم التسليم" in stxt:
-                        status = "submitted"
-                    elif "draft" in stxt or "مسودة" in stxt:
-                        status = "draft"
-                    elif "no submission" in stxt or "no attempt" in stxt or "لم يتم" in stxt:
-                        status = "new"
+                    if "submitted" in stxt or "تم التسليم" in stxt: status = "submitted"
+                    elif "draft" in stxt or "مسودة" in stxt: status = "draft"
+                    elif "no submission" in stxt or "no attempt" in stxt or "لم يتم" in stxt: status = "new"
             return duedate, status
-        except:
-            return 0, "new"
+        except: return 0, "new"
     def assignments(self, uid):
         courses = self.courses(uid)
         if not courses: return []
@@ -305,8 +304,7 @@ class Moodle:
                     if m_obj:
                         raw=clean_text(m_obj.group(1))
                         mts=re.search(r'(\d{10})', raw)
-                        if mts:
-                            q[key]=int(mts.group(1))
+                        if mts: q[key]=int(mts.group(1))
                         else:
                             mdate=re.search(r'(\d{2})/(\d{2})/(\d{4})', raw)
                             if mdate:
@@ -316,14 +314,10 @@ class Moodle:
                                 except: pass
                 q["timecreated"] = q.get("timeopen",0) or 0
                 now=time.time()
-                if q.get("timeclose") and q["timeclose"] < now:
-                    q["status"]="ended"
-                elif q.get("timeopen") and q["timeopen"] > now:
-                    q["status"]="not_started"
-                elif q.get("timeopen") and q.get("timeclose"):
-                    q["status"]="open"
-                else:
-                    q["status"]="available"
+                if q.get("timeclose") and q["timeclose"] < now: q["status"]="ended"
+                elif q.get("timeopen") and q["timeopen"] > now: q["status"]="not_started"
+                elif q.get("timeopen") and q.get("timeclose"): q["status"]="open"
+                else: q["status"]="available"
             except: pass
         return results
     def quizzes(self, uid):
@@ -331,8 +325,7 @@ class Moodle:
         all_q=[]
         for c in courses:
             qs=self.quizzes_for_course(c["id"])
-            for q in qs:
-                q["course_name"]=c.get("fullname","مادة")
+            for q in qs: q["course_name"]=c.get("fullname","مادة")
             all_q.extend(qs)
         return all_q
 
@@ -352,6 +345,18 @@ def safe_url(url):
     if not url: return False
     p=urlsplit(url); return (p.scheme=="https" and p.hostname==urlsplit(MOODLE).hostname and not p.username and not p.password)
 def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
+
+def is_file_mod(mod):
+    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
+    if mn in ("resource","folder"): return True
+    if mn=="url" and not any(x in url for x in ["youtube","youtu","vimeo","video","mp4"]): return True
+    return False
+def is_lecture_mod(mod):
+    mn = mod.get("modname",""); url = (mod.get("url","") or "").lower()
+    if mn in ("page",): return True
+    if mn=="url" and any(x in url for x in ["youtube","youtu","vimeo","video","mp4"]): return True
+    if mn=="resource" and any(x in url for x in ["mp4","video","youtube","youtu"]): return True
+    return False
 
 def main_menu(user):
     if not user:
@@ -428,10 +433,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
+        # 1. حذف رسالة كلمة السر - تيليجرام بيعمل انيميشن التناثر
         try: await update.message.delete()
         except: pass
-        await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅", None)
-        await asyncio.sleep(1)
+        # 2. عشان يبين الحذف زي لما انت تحذف بنفسك: بنبعت رسالة مؤقتة وبنحذفها هي كمان بانيميشن التناثر
+        # هيك المستخدم بشوف حذف مرتين: حذف كلمة السر + حذف رسالة التأكيد
+        tmp_msg = None
+        try:
+            tmp_msg = await context.bot.send_message(chat_id=chat_id, text="🗑️ تم حذف رسالة كلمة المرور ✅")
+            await asyncio.sleep(1.2)
+            try: await tmp_msg.delete()
+            except: pass
+        except: pass
+        await edit_prompt(context, chat_id, prompt_id, "🗑️ *تم حذف رسالة كلمة المرور* ✅\n\n⏳ *جاري الربط...*", None)
+        await asyncio.sleep(0.5)
         await edit_prompt(context, chat_id, prompt_id, "⏳ *جاري الربط...*", None)
         try:
             cookie, uid, fullname = await asyncio.to_thread(Moodle.login_with_password, username, password)
@@ -494,7 +509,16 @@ async def dispatch(query, context, tg_id):
         if data!="settings":
             en=data=="notify_on"; await asyncio.to_thread(set_notifications, tg_id, en); user["notifications"]=int(en)
         en=bool(user["notifications"]); st="مفعلة ✅" if en else "متوقفة 🔕"
-        await query.edit_message_text(f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📄 محاضرة جديدة\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات", reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
+        # جيب آخر الإشعارات
+        last = await asyncio.to_thread(get_last_notifications, tg_id, 5)
+        text = f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📄 محاضرة جديدة\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات\n\n━━━━━━━━━━━━━━━━━\n\n*📩 آخر الإشعارات:*\n\n"
+        if not last:
+            text += "لا توجد إشعارات بعد.\nلما تنزل محاضرة جديدة أو يقرب موعد واجب، رح يوصلك هون."
+        else:
+            for n in last:
+                d = format_date(n["created_at"])
+                text += f"• *{escape_md(n['title'])}*\n  {escape_md(n['body'])[:120]}\n  📅 {d}\n\n"
+        await query.edit_message_text(text[:4000], reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
     api=Moodle(user["token"]); uid=user["moodle_id"]; page=0; refresh=True
     if data.startswith("p:"):
         _,kind,num=data.split(":"); page=int(num); refresh=False
@@ -505,7 +529,7 @@ async def dispatch(query, context, tg_id):
         try:
             _, cid_str, idx_str = data.split("_")
             cid=int(cid_str); idx=int(idx_str)
-            mods_cache = context.user_data.get(f"mods_{cid}", [])
+            mods_cache = context.user_data.get(f"mods_{cid}", []) or context.user_data.get(f"mods_files_{cid}", []) or context.user_data.get(f"mods_lect_{cid}", [])
             if not mods_cache:
                 sections = await asyncio.to_thread(api.content, cid)
                 mods_cache=[]
@@ -513,44 +537,38 @@ async def dispatch(query, context, tg_id):
                     for mod in sec.get("modules", []):
                         mods_cache.append({**mod, "section": sec.get("name","")})
                 context.user_data[f"mods_{cid}"]=mods_cache
-            if idx < len(mods_cache):
-                mod = mods_cache[idx]
-                name = escape_md(mod.get("name",""))
-                sec = escape_md(mod.get("section",""))
-                modname = mod.get("modname","")
-                url = mod.get("url","")
-                desc = escape_md(mod.get("description",""))
-                if modname=="resource":
-                    typ="📄 ملف / محاضرة"; extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
-                elif modname in ["url"]:
-                    typ="🔗 رابط"; extra="هذا رابط خارجي للمحاضرة."
-                elif "video" in str(modname).lower() or "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower():
-                    typ="🎥 فيديو توضيحي"; extra="هذه المحاضرة فيها فيديو توضيحي، اضغط لفتحه."
-                elif modname=="quiz":
-                    typ="⏱ اختبار"; extra="هذا اختبار، اضغط لفتحه."
-                elif modname=="assign":
-                    typ="📝 واجب"; extra="هذا واجب، اضغط لفتحه."
-                elif modname=="forum":
-                    typ="💬 منتدى"; extra="هذا منتدى النقاش للمادة."
-                elif modname=="folder":
-                    typ="📁 مجلد ملفات"; extra="هذا مجلد فيه عدة ملفات للمحاضرة."
-                elif modname=="page":
-                    typ="📖 صفحة"; extra="هذه صفحة شرح للمحاضرة."
-                else:
-                    typ="📚 محتوى"; extra="اضغط لفتح المحتوى."
+            last_type = context.user_data.get(f"last_type_{cid}", "all")
+            if last_type=="files":
+                filtered=[m for m in mods_cache if is_file_mod(m)]
+                mod = filtered[idx] if idx < len(filtered) else mods_cache[idx]
+            elif last_type=="lect":
+                filtered=[m for m in mods_cache if is_lecture_mod(m)]
+                if not filtered: filtered=[m for m in mods_cache if m.get("modname") in ("page",)]
+                mod = filtered[idx] if idx < len(filtered) else mods_cache[idx]
+            else:
+                mod = mods_cache[idx] if idx < len(mods_cache) else None
+            if mod:
+                name = escape_md(mod.get("name","")); sec = escape_md(mod.get("section","")); modname = mod.get("modname",""); url = mod.get("url",""); desc = escape_md(mod.get("description",""))
+                if modname=="resource": typ="📄 ملف / محاضرة"; extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
+                elif modname in ["url"]: typ="🔗 رابط"; extra="هذا رابط خارجي للمحاضرة."
+                elif "video" in str(modname).lower() or "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower(): typ="🎥 فيديو توضيحي"; extra="هذه المحاضرة فيها فيديو توضيحي، اضغط لفتحه."
+                elif modname=="quiz": typ="⏱ اختبار"; extra="هذا اختبار، اضغط لفتحه."
+                elif modname=="assign": typ="📝 واجب"; extra="هذا واجب، اضغط لفتحه."
+                elif modname=="forum": typ="💬 منتدى"; extra="هذا منتدى النقاش للمادة."
+                elif modname=="folder": typ="📁 مجلد ملفات"; extra="هذا مجلد فيه عدة ملفات للمحاضرة."
+                elif modname=="page": typ="📖 محاضرة"; extra="هذه محاضرة شرح، اضغط لفتحها."
+                else: typ="📚 محتوى"; extra="اضغط لفتح المحتوى."
                 has_video = "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower() or "video" in str(modname).lower()
                 text = f"📄 *تفاصيل المحاضرة*\n━━━━━━━━━━━━━━━━━\n\n📌 *الاسم:* {name}\n\n📁 *القسم:* {sec}\n\n*النوع:* {typ}\n\n"
-                if desc:
-                    text += f"📝 *الوصف:*\n{desc}\n\n"
-                if has_video:
-                    text += f"🎥 *يوجد فيديو توضيحي لهذه المحاضرة*\n\n"
+                if desc: text += f"📝 *الوصف:*\n{desc}\n\n"
+                if has_video: text += f"🎥 *يوجد فيديو توضيحي لهذه المحاضرة*\n\n"
                 text += f"{extra}\n\n🔗 *رابط المحاضرة:*\n{escape_md(url)}"
                 btns=[]
-                if safe_url(url):
-                    btns.append([B("📂 فتح الملف / المحاضرة", url=url)])
-                if has_video:
-                    btns.append([B("🎥 فتح الفيديو التوضيحي", url=url)])
-                btns.append([B("↩ العودة للمحاضرات", callback_data=f"c_{cid}")])
+                if safe_url(url): btns.append([B("📂 فتح الملف / المحاضرة", url=url)])
+                if has_video: btns.append([B("🎥 فتح الفيديو التوضيحي", url=url)])
+                if last_type=="files": btns.append([B("↩ العودة للملفات", callback_data=f"files_{cid}")])
+                elif last_type=="lect": btns.append([B("↩ العودة للمحاضرات", callback_data=f"lect_{cid}")])
+                else: btns.append([B("↩ العودة", callback_data=f"c_{cid}")])
                 btns.append(back_button())
                 await query.edit_message_text(text, reply_markup=K(btns), parse_mode="Markdown")
                 return
@@ -563,26 +581,21 @@ async def dispatch(query, context, tg_id):
         def fmt(c): return (f"*{escape_md(item_name(c))}*\n   اضغط لعرض اختبارات المادة", B(escape_md(item_name(c))[:50], callback_data=f"qcourse_{c['id']}"))
         text,kb=paginate(courses, page, "quizzes", "⏱ اختباراتي - اختر المادة", fmt)
         await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
-
     if data.startswith("qcourse_"):
         qcid=int(data.replace("qcourse_",""))
         courses = await asyncio.to_thread(api.courses, uid)
         cname = next((c.get("fullname","مادة") for c in courses if c["id"]==qcid), "مادة")
         quizzes = await asyncio.to_thread(api.quizzes_for_course, qcid)
-        context.user_data[f"quizzes_{qcid}"]=quizzes
         if not quizzes:
             await query.edit_message_text(f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", reply_markup=K([[B("↩ العودة للمواد", callback_data="quizzes")], back_button()]), parse_mode="Markdown")
             return
         text=f"⏱ *اختبارات المادة* ({len(quizzes)})\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\n"
         btns=[]
         for i,q in enumerate(quizzes,1):
-            qname=escape_md(q.get("name",""))
-            st=q.get("status","available")
-            st_txt={"ended":"🔴 انتهى","not_started":"🟡 لم يبدأ","open":"🟢 شغال الآن","available":"⚪ متاح"}.get(st,"⚪ متاح")
+            qname=escape_md(q.get("name","")); st=q.get("status","available"); st_txt={"ended":"🔴 انتهى","not_started":"🟡 لم يبدأ","open":"🟢 شغال الآن","available":"⚪ متاح"}.get(st,"⚪ متاح")
             added=q.get("timecreated") or q.get("timeopen") or 0
             text+=f"{i}. *{qname}*\n   📅 *موعد الإضافة:* {format_date(added)}\n   🟢 *الفتح:* {format_date(q.get('timeopen'))}\n   🔴 *الانتهاء:* {format_date(q.get('timeclose'))}\n   *الحالة:* {st_txt}\n\n"
-            if q.get("coursemodule"):
-                btns.append([B(f"⏱ {escape_md(q.get('name',''))[:45]}", url=f"{MOODLE}/mod/quiz/view.php?id={int(q['coursemodule'])}")])
+            if q.get("coursemodule"): btns.append([B(f"⏱ {escape_md(q.get('name',''))[:45]}", url=f"{MOODLE}/mod/quiz/view.php?id={int(q['coursemodule'])}")])
         btns.append([B("↩ العودة للمواد", callback_data="quizzes")]); btns.append(back_button())
         await query.edit_message_text(text[:4000], reply_markup=K(btns), parse_mode="Markdown"); return
 
@@ -599,8 +612,10 @@ async def dispatch(query, context, tg_id):
         def fmt(c): return (f"*{escape_md(item_name(c))}*", B(escape_md(item_name(c))[:50], callback_data=f"c_{c['id']}"))
         text,kb=paginate(courses, page, kind, "📚 موادي", fmt)
     elif kind.startswith("c_"):
-        cid=int(kind[2:]); courses=await asyncio.to_thread(api.courses, uid)
-        if cid not in {c["id"] for c in courses}: raise MoodleError("المادة غير متاحة لحسابك.")
+        cid=int(kind[2:])
+        courses=await asyncio.to_thread(api.courses, uid)
+        cinfo = next((c for c in courses if c["id"]==cid), None)
+        cname = escape_md(cinfo.get("fullname","مادة")) if cinfo else "مادة"
         sections=await load(kind, lambda: api.content(cid)); mods=[]
         for sec in sections:
             if not sec.get("uservisible",True) or not sec.get("visible",1): continue
@@ -608,35 +623,64 @@ async def dispatch(query, context, tg_id):
                 if not mod.get("visible",1) or not mod.get("uservisible",True): continue
                 mods.append({**mod,"section":sec.get("name","")})
         context.user_data[f"mods_{cid}"]=mods
-        max_page=max(0,(len(mods)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=mods[start:start+PAGE_SIZE]
-        text=f"*📖 المحاضرات ومحتوى المادة* ({len(mods)})\n━━━━━━━━━━━━━━━━━\n\n"
-        buttons=[]
+        files=[m for m in mods if is_file_mod(m)]; lects=[m for m in mods if is_lecture_mod(m)]
+        if not lects: lects=[m for m in mods if m.get("modname") in ("page",)]
+        text=f"📚 *{cname}*\n━━━━━━━━━━━━━━━━━\n\n*اختر ما تريد عرضه:*\n\n📄 *الملفات* ({len(files)})\nملفات PDF و Word و PowerPoint والمجلدات\n\n🎥 *المحاضرات* ({len(lects)})\nصفحات الشرح والفيديوهات التوضيحية"
+        kb=K([[B(f"📄 الملفات ({len(files)})", callback_data=f"files_{cid}")],[B(f"🎥 المحاضرات ({len(lects)})", callback_data=f"lect_{cid}")],[B("↩ العودة لموادي", callback_data="courses")], back_button()])
+        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+    elif kind.startswith("files_"):
+        cid=int(kind.replace("files_","")); context.user_data[f"last_type_{cid}"]="files"
+        sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=[]
+        for sec in sections:
+            if not sec.get("uservisible",True) or not sec.get("visible",1): continue
+            for mod in sec.get("modules",[]):
+                if not mod.get("visible",1) or not mod.get("uservisible",True): continue
+                mods.append({**mod,"section":sec.get("name","")})
+        context.user_data[f"mods_{cid}"]=mods
+        files=[m for m in mods if is_file_mod(m)]; context.user_data[f"mods_files_{cid}"]=files
+        max_page=max(0,(len(files)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=files[start:start+PAGE_SIZE]
+        text=f"*📄 الملفات* ({len(files)})\n━━━━━━━━━━━━━━━━━\n\n"; buttons=[]
         for pos, mod in enumerate(rows):
-            real_idx = start + pos
-            icons={"resource":"📄","url":"🔗","assign":"📝","quiz":"⏱","folder":"📁","page":"📖","forum":"💬","video":"🎥"}
-            ic=icons.get(mod.get("modname"),"📚"); name=escape_md(mod.get("name",""))
-            text+=f"{start+pos+1}. {ic} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n\n"
-            buttons.append([B(f"{ic} {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
-        if not rows: text+="لا توجد بيانات متاحة حالياً.\n"
+            real_idx=start+pos; name=escape_md(mod.get("name","")); text+=f"{start+pos+1}. 📄 *{name}*\n   📁 {escape_md(mod.get('section',''))}\n\n"; buttons.append([B(f"📄 {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
+        if not rows: text+="لا توجد ملفات لهذه المادة حالياً.\n"
         text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
         nav=[]
-        if page2>0: nav.append(B("◀ السابق", callback_data=f"p:c_{cid}:{page2-1}"))
-        if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:c_{cid}:{page2+1}"))
+        if page2>0: nav.append(B("◀ السابق", callback_data=f"p:files_{cid}:{page2-1}"))
+        if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:files_{cid}:{page2+1}"))
         if nav: buttons.append(nav)
-        buttons.append([B("🔄 تحديث", callback_data=f"r:c_{cid}")]); buttons.append(back_button())
-        kb=K(buttons)
+        buttons.append([B("🔄 تحديث", callback_data=f"r:files_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
+        await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
+    elif kind.startswith("lect_"):
+        cid=int(kind.replace("lect_","")); context.user_data[f"last_type_{cid}"]="lect"
+        sections=await load(f"c_{cid}", lambda: api.content(cid)); mods=[]
+        for sec in sections:
+            if not sec.get("uservisible",True) or not sec.get("visible",1): continue
+            for mod in sec.get("modules",[]):
+                if not mod.get("visible",1) or not mod.get("uservisible",True): continue
+                mods.append({**mod,"section":sec.get("name","")})
+        context.user_data[f"mods_{cid}"]=mods
+        lects=[m for m in mods if is_lecture_mod(m)]
+        if not lects: lects=[m for m in mods if m.get("modname") in ("page",)]
+        context.user_data[f"mods_lect_{cid}"]=lects
+        max_page=max(0,(len(lects)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=lects[start:start+PAGE_SIZE]
+        text=f"*🎥 المحاضرات* ({len(lects)})\n━━━━━━━━━━━━━━━━━\n\n"; buttons=[]
+        for pos, mod in enumerate(rows):
+            real_idx=start+pos; name=escape_md(mod.get("name","")); url=(mod.get("url","") or "").lower(); has_vid = "youtube" in url or "youtu" in url or "vimeo" in url or "video" in url; icon="🎥" if has_vid or mod.get("modname") in ("page",) else "📖"; text+=f"{start+pos+1}. {icon} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n"
+            if has_vid: text+=f"   🎥 *يوجد فيديو توضيحي*\n"
+            text+=f"\n"; buttons.append([B(f"{icon} {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
+        if not rows: text+="لا توجد محاضرات لهذه المادة حالياً.\n"
+        text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
+        nav=[]
+        if page2>0: nav.append(B("◀ السابق", callback_data=f"p:lect_{cid}:{page2-1}"))
+        if page2<max_page: nav.append(B("التالي ▶", callback_data=f"p:lect_{cid}:{page2+1}"))
+        if nav: buttons.append(nav)
+        buttons.append([B("🔄 تحديث", callback_data=f"r:lect_{cid}")]); buttons.append([B("↩ العودة", callback_data=f"c_{cid}")]); buttons.append(back_button()); kb=K(buttons)
         await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind=="assign":
-        assigns=await load(kind, lambda: api.assignments(uid))
-        assigns=sorted(assigns, key=lambda x: (x.get("duedate") or 10**12))
-        context.user_data["assigns_cache"]=assigns
+        assigns=await load(kind, lambda: api.assignments(uid)); assigns=sorted(assigns, key=lambda x: (x.get("duedate") or 10**12)); context.user_data["assigns_cache"]=assigns
         def fmt(item):
-            d=item.get("duedate",0)
-            st_raw=item.get("status","new")
-            st_map={"submitted":"✅ تم التسليم","draft":"📝 مسودة","new":"❌ لم يتم التسليم"}
-            st=st_map.get(st_raw,"⚪ غير معروف")
-            if d and d < time.time() and st_raw!="submitted":
-                st+="\n   🔴 انتهى موعد التسليم"
+            d=item.get("duedate",0); st_raw=item.get("status","new"); st_map={"submitted":"✅ تم التسليم","draft":"📝 مسودة","new":"❌ لم يتم التسليم"}; st=st_map.get(st_raw,"⚪ غير معروف")
+            if d and d < time.time() and st_raw!="submitted": st+="\n   🔴 انتهى موعد التسليم"
             line=f"*{escape_md(item_name(item))}*\n   📚 *المادة:* {escape_md(item['course_name'])}\n   📅 *موعد التسليم:* {format_date(d)}\n   📊 *حالة التسليم:* {st}"
             return line, B("📋 "+escape_md(item_name(item))[:42], callback_data=f"a_{item['id']}")
         text,kb=paginate(assigns, page, kind, "📝 واجباتي", fmt)
@@ -645,12 +689,9 @@ async def dispatch(query, context, tg_id):
         if not item:
             assigns2=await asyncio.to_thread(api.assignments, uid); item=next((a for a in assigns2 if a["id"]==aid),None)
         if not item: raise MoodleError("الواجب غير متاح.")
-        d=item.get("duedate",0); st_raw=item.get("status","new")
-        st_map={"submitted":"✅ تم التسليم","draft":"📝 مسودة","new":"❌ لم يتم التسليم"}
-        st=st_map.get(st_raw,"⚪ الحالة غير متاحة")
+        d=item.get("duedate",0); st_raw=item.get("status","new"); st_map={"submitted":"✅ تم التسليم","draft":"📝 مسودة","new":"❌ لم يتم التسليم"}; st=st_map.get(st_raw,"⚪ الحالة غير متاحة")
         text=f"📝 *تفاصيل الواجب*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(item_name(item))}*\n\n📚 *المادة:* {escape_md(item['course_name'])}\n\n📅 *موعد التسليم:*\n{format_date(d)}\n\n📊 *حالة التسليم:* {st}"
-        if d and d < time.time() and st_raw!="submitted":
-            text+=f"\n\n🔴 *انتهى موعد التسليم*"
+        if d and d < time.time() and st_raw!="submitted": text+=f"\n\n🔴 *انتهى موعد التسليم*"
         elif d:
             diff = d - time.time()
             if diff>0:
@@ -676,7 +717,6 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                 user=await asyncio.to_thread(get_user, tg_id)
                 if not user or not user["notifications"]: continue
                 api=Moodle(user["token"]); uid=user["moodle_id"]
-                # 1. إشعار محاضرة جديدة
                 try:
                     courses = await asyncio.to_thread(api.courses, uid)
                     for c in courses:
@@ -686,45 +726,16 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                                 for mod in sec.get("modules", []):
                                     url = mod.get("url","")
                                     if not url: continue
-                                    # لو أول مرة بنفحص، بنحفظ بدون إشعار عشان ما يبعت كل المحاضرات القديمة
                                     already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
                                     if not already:
-                                        # تحقق هل هاي أول فحص؟ لو الجدول فاضي لكل المادة، اعتبرها قديمة واحفظها
-                                        # بنعرف من عدد المحفوظات: لو ما فيه ولا وحدة محفوظة لهاي المادة، احفظ الكل بدون إشعار
-                                        # ببساطة: لو ما كان فيه أي محفوظ للمادة، احفظ بدون إشعار
-                                        # بنفحص بسرعة: لو أول محاضرة بالمادة، بنحفظها وبنكمل
-                                        # الحل: بنبعت إشعار بس لو فيه محفوظات سابقة للمادة
-                                        # عشان نعرف، بنجيب عدد المحفوظات
-                                        # للتبسيط: بنحفظ وبنبعت إشعار، بس أول مرة رح يبعت كتير، فبنحفظ أول مرة بدون إشعار عن طريق فحص
-                                        # هنا بنستخدم حيلة: لو عدد المحفوظات للمادة = 0، احفظ الكل بدون إشعار
-                                        # بنعملها بفحص واحد
-                                        pass
-                                    # المنطق الصح: لو ما شفناها قبل، احفظها، ولو كان فيه محفوظات قديمة للمادة، ابعت إشعار
-                                    # بنجيب هل فيه محفوظات سابقة
-                                    # بنستخدم دالة سريعة: لو is_lecture_seen رجع False، بنحفظ، وبنبعت إشعار إلا إذا كانت أول مرة
-                                    # عشان نمنع إشعارات أول مرة، بنتحقق من وجود أي سجل للمادة
-                                    # بنعملها هيك: بنحفظ أولاً، وبنبعت إشعار فقط إذا كان هناك سجل سابق
-                                    # للتبسيط في هاد الكود: بنحفظ، وبنبعت إشعار فقط إذا كان عدد المحفوظات للمادة > 0 قبل الحفظ
-                                    # بننفذ الفحص هون:
-                                    # (تم تبسيطه: بنبعت إشعار لأي محاضرة جديدة بعد أول فحص)
-                                    # أول فحص: بنحفظ كل المحاضرات بدون إشعار
-                                    # بنعرف أول فحص من عدم وجود أي سجل لهذا المستخدم
-                                    # لذلك بنتحقق:
-                                    if not already:
-                                        # هل هاي أول مرة بنفحص هاد المستخدم؟ بنفحص إذا كان عنده أي محاضرة محفوظة
-                                        # بنستخدم متغير بسيط: لو ما كان فيه أي سجل، بنعتبره أول فحص
-                                        # بنحفظ وبدون إشعار لأول فحص
-                                        # بنعمل فحص سريع عبر الدالة
-                                        # هنا بنستخدم طريقة: بنحفظ وبنبعت إشعار، بس بنتخطى الإشعار إذا كان عدد المحفوظات = 0
-                                        # بنجيب العدد
                                         with database() as conn:
                                             cnt = conn.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=?", (tg_id,)).fetchone()["c"]
                                         await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
                                         if cnt > 0:
                                             await context.bot.send_message(chat_id=tg_id, text=f"🔔 *محاضرة جديدة نزلت*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n📄 *المحاضرة:* {escape_md(mod.get('name','محاضرة'))}\n\nاضغط موادي لعرضها.", reply_markup=K([[B("📚 فتح موادي", callback_data="courses")]]), parse_mode="Markdown")
+                                            await asyncio.to_thread(save_notification, tg_id, "محاضرة جديدة نزلت", f"{c.get('fullname','مادة')} - {mod.get('name','محاضرة')}")
                         except: continue
                 except: pass
-                # 2. تذكيرات الواجبات والاختبارات
                 events,_=await asyncio.to_thread(get_events, api, uid); now=time.time()
                 for ev in events:
                     d=ev["deadline"]
@@ -736,6 +747,7 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                             if st=="submitted": continue
                         except MoodleError: pass
                     await context.bot.send_message(chat_id=tg_id, text=f"🔔 *تذكير من Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(ev['type'])}*\n\n📝 {escape_md(ev['name'])}\n\n📚 *المادة:* {escape_md(ev['course'])}\n\n📅 *الموعد:* {format_date(d)}", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)]]), parse_mode="Markdown")
+                    await asyncio.to_thread(save_notification, tg_id, f"تذكير: {ev['type']}", f"{ev['name']} - {ev['course']}")
                     await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
         except: logging.warning("Reminder error")
 
