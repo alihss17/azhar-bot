@@ -78,7 +78,6 @@ def save_lecture_seen(tg_id, course_id, url):
 def save_notification(tg_id, title, body):
     with database() as conn:
         conn.execute("INSERT INTO notifications_history (telegram_id, title, body, created_at) VALUES (?,?,?,?)", (tg_id, title, body, int(time.time())))
-        # خلي آخر 20 بس
         conn.execute("DELETE FROM notifications_history WHERE id NOT IN (SELECT id FROM notifications_history WHERE telegram_id=? ORDER BY id DESC LIMIT 20)", (tg_id,))
 def get_last_notifications(tg_id, limit=5):
     with database() as conn:
@@ -385,13 +384,13 @@ def get_events(api, uid):
     try:
         for item in api.assignments(uid):
             d=item.get("duedate",0)
-            if d: events.append({"id":f"assign_{item['id']}","name":item_name(item),"course":item["course_name"],"deadline":d,"type":"تسليم واجب","assign_id":item["id"]})
+            if d: events.append({"id":f"assign_{item['id']}","name":item_name(item),"course":item["course_name"],"deadline":d,"type":"تسليم واجب","assign_id":item["id"],"course_id":item.get("course")})
     except MoodleError: errors.append("الواجبات")
     try:
         for item in api.quizzes(uid):
             for f,l in (("timeopen","فتح اختبار"),("timeclose","إغلاق اختبار")):
                 d=item.get(f,0)
-                if d: events.append({"id":f"quiz_{item['id']}_{f}","name":item_name(item),"course":item.get("course_name","مادة"),"deadline":d,"type":l})
+                if d: events.append({"id":f"quiz_{item['id']}_{f}","name":item_name(item),"course":item.get("course_name","مادة"),"deadline":d,"type":l,"course_id":item.get("course")})
     except MoodleError: errors.append("الاختبارات")
     return sorted(events, key=lambda x: x["deadline"]), errors
 
@@ -433,11 +432,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
-        # 1. حذف رسالة كلمة السر - تيليجرام بيعمل انيميشن التناثر
         try: await update.message.delete()
         except: pass
-        # 2. عشان يبين الحذف زي لما انت تحذف بنفسك: بنبعت رسالة مؤقتة وبنحذفها هي كمان بانيميشن التناثر
-        # هيك المستخدم بشوف حذف مرتين: حذف كلمة السر + حذف رسالة التأكيد
         tmp_msg = None
         try:
             tmp_msg = await context.bot.send_message(chat_id=chat_id, text="🗑️ تم حذف رسالة كلمة المرور ✅")
@@ -509,7 +505,6 @@ async def dispatch(query, context, tg_id):
         if data!="settings":
             en=data=="notify_on"; await asyncio.to_thread(set_notifications, tg_id, en); user["notifications"]=int(en)
         en=bool(user["notifications"]); st="مفعلة ✅" if en else "متوقفة 🔕"
-        # جيب آخر الإشعارات
         last = await asyncio.to_thread(get_last_notifications, tg_id, 5)
         text = f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📄 محاضرة جديدة\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات\n\n━━━━━━━━━━━━━━━━━\n\n*📩 آخر الإشعارات:*\n\n"
         if not last:
@@ -717,6 +712,9 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                 user=await asyncio.to_thread(get_user, tg_id)
                 if not user or not user["notifications"]: continue
                 api=Moodle(user["token"]); uid=user["moodle_id"]
+                with database() as conn:
+                    total_seen = conn.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=?", (tg_id,)).fetchone()["c"]
+                is_first_run = (total_seen == 0)
                 try:
                     courses = await asyncio.to_thread(api.courses, uid)
                     for c in courses:
@@ -728,12 +726,11 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                                     if not url: continue
                                     already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
                                     if not already:
-                                        with database() as conn:
-                                            cnt = conn.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=?", (tg_id,)).fetchone()["c"]
                                         await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
-                                        if cnt > 0:
-                                            await context.bot.send_message(chat_id=tg_id, text=f"🔔 *محاضرة جديدة نزلت*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n📄 *المحاضرة:* {escape_md(mod.get('name','محاضرة'))}\n\nاضغط موادي لعرضها.", reply_markup=K([[B("📚 فتح موادي", callback_data="courses")]]), parse_mode="Markdown")
-                                            await asyncio.to_thread(save_notification, tg_id, "محاضرة جديدة نزلت", f"{c.get('fullname','مادة')} - {mod.get('name','محاضرة')}")
+                                        if is_first_run: continue
+                                        # زر بيوديك على نفس المادة، مش على كل المواد
+                                        await context.bot.send_message(chat_id=tg_id, text=f"🔔 *محاضرة جديدة نزلت*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n📄 *المحاضرة:* {escape_md(mod.get('name','محاضرة'))}\n\nاضغط لفتح المادة.", reply_markup=K([[B("📚 فتح نفس المادة", callback_data=f"c_{c['id']}")],[B("🏠 القائمة الرئيسية", callback_data="home")]]), parse_mode="Markdown")
+                                        await asyncio.to_thread(save_notification, tg_id, "محاضرة جديدة نزلت", f"{c.get('fullname','مادة')} - {mod.get('name','محاضرة')}")
                         except: continue
                 except: pass
                 events,_=await asyncio.to_thread(get_events, api, uid); now=time.time()
@@ -741,12 +738,22 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
                     d=ev["deadline"]
                     if not now<d<=now+86400: continue
                     if await asyncio.to_thread(reminder_sent, tg_id, ev["id"], d): continue
+                    if is_first_run:
+                        await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
+                        continue
                     if ev.get("assign_id"):
                         try:
                             st=await asyncio.to_thread(api.submission, ev["assign_id"], uid)
                             if st=="submitted": continue
                         except MoodleError: pass
-                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *تذكير من Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(ev['type'])}*\n\n📝 {escape_md(ev['name'])}\n\n📚 *المادة:* {escape_md(ev['course'])}\n\n📅 *الموعد:* {format_date(d)}", reply_markup=K([[B("🌐 فتح Moodle", url=MOODLE)]]), parse_mode="Markdown")
+                    # زر بيوديك على نفس الواجب / نفس المادة
+                    btns=[]
+                    if ev.get("assign_id"):
+                        btns.append([B("📝 فتح نفس الواجب", callback_data=f"a_{ev['assign_id']}")])
+                    if ev.get("course_id"):
+                        btns.append([B("📚 فتح نفس المادة", callback_data=f"c_{ev['course_id']}")])
+                    btns.append([B("🏠 القائمة الرئيسية", callback_data="home")])
+                    await context.bot.send_message(chat_id=tg_id, text=f"🔔 *تذكير من Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\n📌 *{escape_md(ev['type'])}*\n\n📝 {escape_md(ev['name'])}\n\n📚 *المادة:* {escape_md(ev['course'])}\n\n📅 *الموعد:* {format_date(d)}", reply_markup=K(btns), parse_mode="Markdown")
                     await asyncio.to_thread(save_notification, tg_id, f"تذكير: {ev['type']}", f"{ev['name']} - {ev['course']}")
                     await asyncio.to_thread(save_reminder, tg_id, ev["id"], d)
         except: logging.warning("Reminder error")
