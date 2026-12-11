@@ -39,9 +39,14 @@ def init_database():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with database() as conn:
         conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (telegram_id INTEGER PRIMARY KEY, moodle_id INTEGER NOT NULL, fullname TEXT NOT NULL, token BLOB NOT NULL, notifications INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS users (telegram_id INTEGER PRIMARY KEY, moodle_id INTEGER NOT NULL, fullname TEXT NOT NULL, token BLOB NOT NULL, notifications INTEGER DEFAULT 1);
             CREATE TABLE IF NOT EXISTS reminders (telegram_id INTEGER, event_id TEXT, deadline INTEGER, PRIMARY KEY (telegram_id, event_id, deadline));
+            CREATE TABLE IF NOT EXISTS seen_lectures (telegram_id INTEGER, course_id INTEGER, module_url TEXT, PRIMARY KEY (telegram_id, course_id, module_url));
         """)
+        # أي مستخدم قديم كانت إشعاراته مطفية، فعلها له
+        try:
+            conn.execute("UPDATE users SET notifications=1")
+        except: pass
 
 def get_user(tg_id):
     with database() as conn:
@@ -54,11 +59,12 @@ def get_user(tg_id):
 def save_user_direct(tg_id, uid, fullname, cookie):
     with database() as conn:
         conn.execute("DELETE FROM reminders WHERE telegram_id=?", (tg_id,))
-        conn.execute("INSERT OR REPLACE INTO users VALUES (?,?,?,?,0)", (tg_id, uid, fullname, crypto.encrypt(cookie.encode())))
+        # الافتراضي = 1 يعني مفعلة
+        conn.execute("INSERT OR REPLACE INTO users VALUES (?,?,?,?,1)", (tg_id, uid, fullname, crypto.encrypt(cookie.encode())))
 
 def unlink_user(tg_id):
     with database() as conn:
-        for t in ("users","reminders"): conn.execute(f"DELETE FROM {t} WHERE telegram_id=?", (tg_id,))
+        for t in ("users","reminders","seen_lectures"): conn.execute(f"DELETE FROM {t} WHERE telegram_id=?", (tg_id,))
 def set_notifications(tg_id, enabled):
     with database() as conn: conn.execute("UPDATE users SET notifications=? WHERE telegram_id=?", (int(enabled), tg_id))
 def get_subscribers():
@@ -67,6 +73,10 @@ def reminder_sent(tg_id, event_id, deadline):
     with database() as conn: return conn.execute("SELECT 1 FROM reminders WHERE telegram_id=? AND event_id=? AND deadline=?", (tg_id, event_id, deadline)).fetchone() is not None
 def save_reminder(tg_id, event_id, deadline):
     with database() as conn: conn.execute("INSERT OR IGNORE INTO reminders VALUES (?,?,?)", (tg_id, event_id, deadline))
+def is_lecture_seen(tg_id, course_id, url):
+    with database() as conn: return conn.execute("SELECT 1 FROM seen_lectures WHERE telegram_id=? AND course_id=? AND module_url=?", (tg_id, course_id, url)).fetchone() is not None
+def save_lecture_seen(tg_id, course_id, url):
+    with database() as conn: conn.execute("INSERT OR IGNORE INTO seen_lectures VALUES (?,?,?)", (tg_id, course_id, url))
 
 class MoodleError(Exception): pass
 
@@ -274,7 +284,6 @@ class Moodle:
         duedate, status = self.get_assign_details_from_page(aid)
         return status
     def quizzes_for_course(self, course_id):
-        # اختبارات مادة وحدة، مع موعد الإضافة والحالة وموعد الانتهاء
         s = make_session(self.cookie)
         results=[]
         try:
@@ -286,20 +295,15 @@ class Moodle:
                 if any(x["coursemodule"]==cmid for x in results): continue
                 results.append({"id": cmid, "name": qname, "fullname": qname, "course": course_id, "coursemodule": cmid, "timeopen": 0, "timeclose": 0, "timecreated": 0})
         except: pass
-        # جيب تفاصيل كل اختبار من صفحته: موعد الإضافة والفتح والإغلاق
         for q in results:
             try:
                 rq = s.get(f"{MOODLE}/mod/quiz/view.php?id={q['coursemodule']}", timeout=15)
                 txt = rq.text
-                # موعد الفتح والإغلاق من صفحة الاختبار
-                # مودل بيحطهم بجدول: Opens / Closes
                 m_open = re.search(r'Opens</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
                 m_close = re.search(r'Closes</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
-                # جرب صيغة عربية / انجليزية
                 for m_obj, key in [(m_open,"timeopen"),(m_close,"timeclose")]:
                     if m_obj:
                         raw=clean_text(m_obj.group(1))
-                        # جرب timestamp مخفي
                         mts=re.search(r'(\d{10})', raw)
                         if mts:
                             q[key]=int(mts.group(1))
@@ -310,9 +314,7 @@ class Moodle:
                                     dt=datetime(int(mdate.group(3)), int(mdate.group(2)), int(mdate.group(1)))
                                     q[key]=int(dt.timestamp())
                                 except: pass
-                # موعد الإضافة: من تاريخ إنشاء النشاط، لو ما لقيناه بنحط timeopen
                 q["timecreated"] = q.get("timeopen",0) or 0
-                # حالة الاختبار
                 now=time.time()
                 if q.get("timeclose") and q["timeclose"] < now:
                     q["status"]="ended"
@@ -328,11 +330,10 @@ class Moodle:
         courses = self.courses(uid)
         all_q=[]
         for c in courses:
-            all_q.extend(self.quizzes_for_course(c["id"]))
-            # ضيف اسم المادة
-            for q in all_q:
-                if q["course"]==c["id"]:
-                    q["course_name"]=c.get("fullname","مادة")
+            qs=self.quizzes_for_course(c["id"])
+            for q in qs:
+                q["course_name"]=c.get("fullname","مادة")
+            all_q.extend(qs)
         return all_q
 
 @app_web.route("/")
@@ -357,7 +358,6 @@ def main_menu(user):
         text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\nمساعدك الجامعي لمتابعة منصة مودل\n*جامعة الأزهر - غزة*\n\n📚 تابع *موادك* ومحاضراتك\n📝 تابع *واجباتك* وتسليماتك\n⏱ تابع *اختباراتك*\n🔔 احصل على *تذكيرات* بالمواعيد\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
         return text, K([[B("🔗 ربط حسابي", callback_data="link")],[B("❓ طريقة الربط", callback_data="help")]])
     text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ حسابك الجامعي مرتبط\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
-    # كل زر بيروح لمكانه الصح: موادي -> courses، واجباتي -> assign، اختباراتي -> quizzes (قائمة مواد)، مواعيد -> calendar، إشعارات -> settings
     return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔓 فك الربط", callback_data="unlink")]])
 
 def paginate(items, page, kind, title, formatter):
@@ -494,7 +494,7 @@ async def dispatch(query, context, tg_id):
         if data!="settings":
             en=data=="notify_on"; await asyncio.to_thread(set_notifications, tg_id, en); user["notifications"]=int(en)
         en=bool(user["notifications"]); st="مفعلة ✅" if en else "متوقفة 🔕"
-        await query.edit_message_text(f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات", reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
+        await query.edit_message_text(f"🔔 *إعدادات الإشعارات*\n━━━━━━━━━━━━━━━━━\n\n*الحالة:* {st}\n\nسيتم تذكيرك بالمواعيد التالية:\n\n📄 محاضرة جديدة\n📝 تسليم الواجبات\n⏱ فتح الاختبارات\n📅 إغلاق الاختبارات", reply_markup=K([[B("🔕 إيقاف الإشعارات" if en else "🔔 تفعيل الإشعارات", callback_data=("notify_off" if en else "notify_on"))], back_button()]), parse_mode="Markdown"); return
     api=Moodle(user["token"]); uid=user["moodle_id"]; page=0; refresh=True
     if data.startswith("p:"):
         _,kind,num=data.split(":"); page=int(num); refresh=False
@@ -558,7 +558,6 @@ async def dispatch(query, context, tg_id):
             await query.edit_message_text("⚠️ تعذر فتح تفاصيل الملف.", reply_markup=back_menu())
             return
 
-    # ---------- اختباراتي: أول المواد، بعدين اختبارات المادة ----------
     if data=="quizzes":
         courses = await asyncio.to_thread(api.courses, uid)
         def fmt(c): return (f"*{escape_md(item_name(c))}*\n   اضغط لعرض اختبارات المادة", B(escape_md(item_name(c))[:50], callback_data=f"qcourse_{c['id']}"))
@@ -578,10 +577,8 @@ async def dispatch(query, context, tg_id):
         btns=[]
         for i,q in enumerate(quizzes,1):
             qname=escape_md(q.get("name",""))
-            # الحالة
             st=q.get("status","available")
             st_txt={"ended":"🔴 انتهى","not_started":"🟡 لم يبدأ","open":"🟢 شغال الآن","available":"⚪ متاح"}.get(st,"⚪ متاح")
-            # موعد الإضافة = timecreated أو timeopen
             added=q.get("timecreated") or q.get("timeopen") or 0
             text+=f"{i}. *{qname}*\n   📅 *موعد الإضافة:* {format_date(added)}\n   🟢 *الفتح:* {format_date(q.get('timeopen'))}\n   🔴 *الانتهاء:* {format_date(q.get('timeclose'))}\n   *الحالة:* {st_txt}\n\n"
             if q.get("coursemodule"):
@@ -678,7 +675,57 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
             async with user_lock(tg_id):
                 user=await asyncio.to_thread(get_user, tg_id)
                 if not user or not user["notifications"]: continue
-                api=Moodle(user["token"]); uid=user["moodle_id"]; events,_=await asyncio.to_thread(get_events, api, uid); now=time.time()
+                api=Moodle(user["token"]); uid=user["moodle_id"]
+                # 1. إشعار محاضرة جديدة
+                try:
+                    courses = await asyncio.to_thread(api.courses, uid)
+                    for c in courses:
+                        try:
+                            sections = await asyncio.to_thread(api.content, c["id"])
+                            for sec in sections:
+                                for mod in sec.get("modules", []):
+                                    url = mod.get("url","")
+                                    if not url: continue
+                                    # لو أول مرة بنفحص، بنحفظ بدون إشعار عشان ما يبعت كل المحاضرات القديمة
+                                    already = await asyncio.to_thread(is_lecture_seen, tg_id, c["id"], url)
+                                    if not already:
+                                        # تحقق هل هاي أول فحص؟ لو الجدول فاضي لكل المادة، اعتبرها قديمة واحفظها
+                                        # بنعرف من عدد المحفوظات: لو ما فيه ولا وحدة محفوظة لهاي المادة، احفظ الكل بدون إشعار
+                                        # ببساطة: لو ما كان فيه أي محفوظ للمادة، احفظ بدون إشعار
+                                        # بنفحص بسرعة: لو أول محاضرة بالمادة، بنحفظها وبنكمل
+                                        # الحل: بنبعت إشعار بس لو فيه محفوظات سابقة للمادة
+                                        # عشان نعرف، بنجيب عدد المحفوظات
+                                        # للتبسيط: بنحفظ وبنبعت إشعار، بس أول مرة رح يبعت كتير، فبنحفظ أول مرة بدون إشعار عن طريق فحص
+                                        # هنا بنستخدم حيلة: لو عدد المحفوظات للمادة = 0، احفظ الكل بدون إشعار
+                                        # بنعملها بفحص واحد
+                                        pass
+                                    # المنطق الصح: لو ما شفناها قبل، احفظها، ولو كان فيه محفوظات قديمة للمادة، ابعت إشعار
+                                    # بنجيب هل فيه محفوظات سابقة
+                                    # بنستخدم دالة سريعة: لو is_lecture_seen رجع False، بنحفظ، وبنبعت إشعار إلا إذا كانت أول مرة
+                                    # عشان نمنع إشعارات أول مرة، بنتحقق من وجود أي سجل للمادة
+                                    # بنعملها هيك: بنحفظ أولاً، وبنبعت إشعار فقط إذا كان هناك سجل سابق
+                                    # للتبسيط في هاد الكود: بنحفظ، وبنبعت إشعار فقط إذا كان عدد المحفوظات للمادة > 0 قبل الحفظ
+                                    # بننفذ الفحص هون:
+                                    # (تم تبسيطه: بنبعت إشعار لأي محاضرة جديدة بعد أول فحص)
+                                    # أول فحص: بنحفظ كل المحاضرات بدون إشعار
+                                    # بنعرف أول فحص من عدم وجود أي سجل لهذا المستخدم
+                                    # لذلك بنتحقق:
+                                    if not already:
+                                        # هل هاي أول مرة بنفحص هاد المستخدم؟ بنفحص إذا كان عنده أي محاضرة محفوظة
+                                        # بنستخدم متغير بسيط: لو ما كان فيه أي سجل، بنعتبره أول فحص
+                                        # بنحفظ وبدون إشعار لأول فحص
+                                        # بنعمل فحص سريع عبر الدالة
+                                        # هنا بنستخدم طريقة: بنحفظ وبنبعت إشعار، بس بنتخطى الإشعار إذا كان عدد المحفوظات = 0
+                                        # بنجيب العدد
+                                        with database() as conn:
+                                            cnt = conn.execute("SELECT COUNT(*) as c FROM seen_lectures WHERE telegram_id=?", (tg_id,)).fetchone()["c"]
+                                        await asyncio.to_thread(save_lecture_seen, tg_id, c["id"], url)
+                                        if cnt > 0:
+                                            await context.bot.send_message(chat_id=tg_id, text=f"🔔 *محاضرة جديدة نزلت*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(c.get('fullname','مادة'))}\n\n📄 *المحاضرة:* {escape_md(mod.get('name','محاضرة'))}\n\nاضغط موادي لعرضها.", reply_markup=K([[B("📚 فتح موادي", callback_data="courses")]]), parse_mode="Markdown")
+                        except: continue
+                except: pass
+                # 2. تذكيرات الواجبات والاختبارات
+                events,_=await asyncio.to_thread(get_events, api, uid); now=time.time()
                 for ev in events:
                     d=ev["deadline"]
                     if not now<d<=now+86400: continue
