@@ -83,7 +83,6 @@ def clean_text(t):
     t=html.unescape(t); t=re.sub(r'<[^>]+>','',t); t=t.replace("&nbsp;"," ").strip(); t=re.sub(r'\s+',' ',t); return t
 
 def escape_md(t):
-    # اهرب من حروف الماركداون عشان ما يخرب الخط العريض
     return str(t or "").replace("*","").replace("_","").replace("[","").replace("]","").replace("`","")
 
 class Moodle:
@@ -157,12 +156,10 @@ class Moodle:
             if name in ["My courses","موادي","Dashboard","Home"]: continue
             if cid not in found: found[cid]=name
         return [{"id": int(k), "fullname": v, "visible":1} for k,v in found.items()]
-
     def content(self, course_id):
         try:
             data = self.ajax("core_course_get_contents", courseid=course_id)
             if isinstance(data, list) and data:
-                # نظف البيانات
                 out=[]
                 for sec in data:
                     mods=[]
@@ -193,30 +190,22 @@ class Moodle:
             if mm["url"] not in seen:
                 seen.add(mm["url"]); uniq.append(mm)
         return [{"id":0,"name":"المحتوى","visible":1,"uservisible":True,"modules":uniq}]
-
     def get_assign_details_from_page(self, cmid):
-        # جيب موعد التسليم + حالة التسليم من صفحة الواجب نفسها
         s = make_session(self.cookie)
         try:
             r = s.get(f"{MOODLE}/mod/assign/view.php?id={cmid}", timeout=15)
             txt = r.text
             duedate = 0
-            # 1. حاول من جدول Submission status
-            # مودل بيحط Due date بهاد الشكل: Friday, 12 December 2026, 11:59 PM
-            # بندور على أي تاريخ بعد كلمة Due date
             m = re.search(r'Due date</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
             if m:
                 raw = clean_text(m.group(1))
-                # جرب صيغ مختلفة
                 for fmt in ("%A, %d %B %Y, %I:%M %p", "%d %B %Y, %I:%M %p", "%d/%m/%Y", "%Y-%m-%d"):
                     try:
-                        # حول اسم الشهر الانجليزي
                         dt = datetime.strptime(raw, fmt)
                         duedate = int(dt.timestamp())
                         break
                     except: pass
                 if duedate==0:
-                    # جرب نجيب timestamp من data
                     m2 = re.search(r'(\d{2})/(\d{2})/(\d{4})', raw)
                     if m2:
                         try:
@@ -226,15 +215,11 @@ class Moodle:
             if duedate==0:
                 m3 = re.search(r'duedate[^0-9]{0,20}(\d{10})', txt)
                 if m3: duedate = int(m3.group(1))
-            # حالة التسليم
             status = "new"
             if "Submitted for grading" in txt:
                 status = "submitted"
             elif "Submission status" in txt and "Draft" in txt:
                 status = "draft"
-            elif "No submission" in txt or "No attempt" in txt or "لم يتم التسليم" in txt:
-                status = "new"
-            # لو فيه Submission status table وفيه Submitted
             if "Submission status" in txt:
                 mst = re.search(r'Submission status</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
                 if mst:
@@ -248,7 +233,6 @@ class Moodle:
             return duedate, status
         except:
             return 0, "new"
-
     def assignments(self, uid):
         courses = self.courses(uid)
         if not courses: return []
@@ -257,18 +241,15 @@ class Moodle:
         for c in courses:
             cid = c["id"]; cname = c.get("fullname","مادة")
             found_here=[]
-            # الطريقة الأصح: من صفحة المادة نفسها، مش من index، عشان نجيب كل المواد
             try:
                 rc = s.get(f"{MOODLE}/course/view.php?id={cid}", timeout=20)
                 for m in re.finditer(r'href="[^"]*mod/assign/view\.php\?id=(\d+)[^"]*"[^>]*>.*?(?:<span[^>]*class="instancename"[^>]*>(.*?)</span>|>([^<]{3,120})</a>)', rc.text, re.DOTALL):
                     aname=clean_text(m.group(2) or m.group(3) or "")
                     if len(aname)<3: continue
-                    if aname in ["Assignment","الواجب"]: continue
                     cmid=int(m.group(1))
                     if any(x["cmid"]==cmid for x in found_here): continue
                     found_here.append({"id": cmid, "name": aname, "fullname": aname, "course_name": cname, "course": cid, "cmid": cmid, "duedate": 0, "status": "new", "visible":1})
             except: pass
-            # لو ما لقينا من صفحة المادة، جرب index
             if not found_here:
                 try:
                     r = s.get(f"{MOODLE}/mod/assign/index.php?id={cid}", timeout=20)
@@ -280,58 +261,79 @@ class Moodle:
                         found_here.append({"id": cmid, "name": aname, "fullname": aname, "course_name": cname, "course": cid, "cmid": cmid, "duedate": 0, "status": "new", "visible":1})
                 except: pass
             all_assigns.extend(found_here)
-        # شيل التكرار
         seen=set(); uniq=[]
         for a in all_assigns:
             if a["cmid"] not in seen:
                 seen.add(a["cmid"]); uniq.append(a)
-        # جيب موعد التسليم + الحالة لكل واجب
         for a in uniq:
             duedate, status = self.get_assign_details_from_page(a["cmid"])
             a["duedate"] = duedate
             a["status"] = status
         return uniq
-
     def submission(self, aid, uid):
         duedate, status = self.get_assign_details_from_page(aid)
         return status
-
-    def quizzes(self, uid):
-        courses = self.courses(uid)
-        if not courses: return []
+    def quizzes_for_course(self, course_id):
+        # اختبارات مادة وحدة، مع موعد الإضافة والحالة وموعد الانتهاء
         s = make_session(self.cookie)
         results=[]
-        for c in courses:
-            cid=c["id"]; cname=c.get("fullname","مادة")
-            try:
-                rc = s.get(f"{MOODLE}/course/view.php?id={cid}", timeout=20)
-                for m in re.finditer(r'href="[^"]*mod/quiz/view\.php\?id=(\d+)[^"]*"[^>]*>.*?(?:<span[^>]*class="instancename"[^>]*>(.*?)</span>|>([^<]{3,120})</a>)', rc.text, re.DOTALL):
-                    qname=clean_text(m.group(2) or m.group(3) or "")
-                    if len(qname)<3: continue
-                    cmid=int(m.group(1))
-                    if any(x["coursemodule"]==cmid for x in results): continue
-                    results.append({"id": cmid, "name": qname, "fullname": qname, "course": cid, "course_name": cname, "coursemodule": cmid, "timeopen": 0, "timeclose": 0})
-            except: continue
-        return results
-
-    def grades(self, course_id, uid):
-        s = make_session(self.cookie)
         try:
-            r = s.get(f"{MOODLE}/grade/report/user/index.php?id={course_id}", timeout=20)
-            results=[]
-            for m in re.finditer(r'class="gradeitemheader"[^>]*>(.*?)</td>.*?(?:class="grade"[^>]*>(.*?)</td>.*?class="range"[^>]*>(.*?)</td>)?', r.text, re.DOTALL):
-                name=clean_text(m.group(1))
-                if len(name)<2: continue
-                if name in ["Grade item","عنصر التقدير","Category","الفئة"]: continue
-                grade=clean_text(m.group(2) or "") if m.group(2) else "—"
-                maxg=clean_text(m.group(3) or "") if m.group(3) else "—"
-                grade=re.sub(r'<[^>]+>','',grade).strip()
-                if not grade: grade="—"
-                results.append({"itemname": name, "gradeformatted": grade, "grademaxformatted": maxg})
-            if results:
-                return results
+            rc = s.get(f"{MOODLE}/course/view.php?id={course_id}", timeout=20)
+            for m in re.finditer(r'href="[^"]*mod/quiz/view\.php\?id=(\d+)[^"]*"[^>]*>.*?(?:<span[^>]*class="instancename"[^>]*>(.*?)</span>|>([^<]{3,120})</a>)', rc.text, re.DOTALL):
+                qname=clean_text(m.group(2) or m.group(3) or "")
+                if len(qname)<3: continue
+                cmid=int(m.group(1))
+                if any(x["coursemodule"]==cmid for x in results): continue
+                results.append({"id": cmid, "name": qname, "fullname": qname, "course": course_id, "coursemodule": cmid, "timeopen": 0, "timeclose": 0, "timecreated": 0})
         except: pass
-        return []
+        # جيب تفاصيل كل اختبار من صفحته: موعد الإضافة والفتح والإغلاق
+        for q in results:
+            try:
+                rq = s.get(f"{MOODLE}/mod/quiz/view.php?id={q['coursemodule']}", timeout=15)
+                txt = rq.text
+                # موعد الفتح والإغلاق من صفحة الاختبار
+                # مودل بيحطهم بجدول: Opens / Closes
+                m_open = re.search(r'Opens</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
+                m_close = re.search(r'Closes</td>\s*<td[^>]*>(.*?)</td>', txt, re.DOTALL)
+                # جرب صيغة عربية / انجليزية
+                for m_obj, key in [(m_open,"timeopen"),(m_close,"timeclose")]:
+                    if m_obj:
+                        raw=clean_text(m_obj.group(1))
+                        # جرب timestamp مخفي
+                        mts=re.search(r'(\d{10})', raw)
+                        if mts:
+                            q[key]=int(mts.group(1))
+                        else:
+                            mdate=re.search(r'(\d{2})/(\d{2})/(\d{4})', raw)
+                            if mdate:
+                                try:
+                                    dt=datetime(int(mdate.group(3)), int(mdate.group(2)), int(mdate.group(1)))
+                                    q[key]=int(dt.timestamp())
+                                except: pass
+                # موعد الإضافة: من تاريخ إنشاء النشاط، لو ما لقيناه بنحط timeopen
+                q["timecreated"] = q.get("timeopen",0) or 0
+                # حالة الاختبار
+                now=time.time()
+                if q.get("timeclose") and q["timeclose"] < now:
+                    q["status"]="ended"
+                elif q.get("timeopen") and q["timeopen"] > now:
+                    q["status"]="not_started"
+                elif q.get("timeopen") and q.get("timeclose"):
+                    q["status"]="open"
+                else:
+                    q["status"]="available"
+            except: pass
+        return results
+    def quizzes(self, uid):
+        courses = self.courses(uid)
+        all_q=[]
+        for c in courses:
+            all_q.extend(self.quizzes_for_course(c["id"]))
+            # ضيف اسم المادة
+            for q in all_q:
+                if q["course"]==c["id"]:
+                    q["course_name"]=c.get("fullname","مادة")
+        return all_q
 
 @app_web.route("/")
 def home(): return "Azhar Plus is Running!"
@@ -352,10 +354,11 @@ def cancel_kb(): return K([[B("❌ إلغاء", callback_data="cancel_link")]])
 
 def main_menu(user):
     if not user:
-        text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\nمساعدك الجامعي لمتابعة منصة مودل\n*جامعة الأزهر - غزة*\n\n📚 تابع *موادك* ومحاضراتك\n📝 تابع *واجباتك* وتسليماتك\n⏱ تابع *اختباراتك*\n📊 تابع *علاماتك*\n🔔 احصل على *تذكيرات* بالمواعيد\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
+        text=("🎓 *أهلاً بك في Azhar Plus*\n━━━━━━━━━━━━━━━━━\n\nمساعدك الجامعي لمتابعة منصة مودل\n*جامعة الأزهر - غزة*\n\n📚 تابع *موادك* ومحاضراتك\n📝 تابع *واجباتك* وتسليماتك\n⏱ تابع *اختباراتك*\n🔔 احصل على *تذكيرات* بالمواعيد\n\nاربط حسابك للبدء 👇\n\nخدمة طلابية غير رسمية\n👨‍💻 صنع بواسطة *علي شبير*")
         return text, K([[B("🔗 ربط حسابي", callback_data="link")],[B("❓ طريقة الربط", callback_data="help")]])
-    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS • 2.0*\n\n✅ حسابك الجامعي مرتبط\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
-    return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes"), B("📊 علاماتي", callback_data="grades")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔓 فك الربط", callback_data="unlink")]])
+    text=(f"🎓 *أهلاً وسهلاً بك، {escape_md(user['fullname'])}*\n━━━━━━━━━━━━━━━━━\n*AZHAR PLUS*\n\n✅ حسابك الجامعي مرتبط\n\n*ماذا تريد أن تتابع اليوم؟* 👇")
+    # كل زر بيروح لمكانه الصح: موادي -> courses، واجباتي -> assign، اختباراتي -> quizzes (قائمة مواد)، مواعيد -> calendar، إشعارات -> settings
+    return text, K([[B("📚 موادي", callback_data="courses"), B("📝 واجباتي", callback_data="assign")],[B("⏱ اختباراتي", callback_data="quizzes")],[B("📅 المواعيد", callback_data="calendar"), B("🔔 الإشعارات", callback_data="settings")],[B("🌐 منصة Moodle", url=MOODLE)],[B("🔓 فك الربط", callback_data="unlink")]])
 
 def paginate(items, page, kind, title, formatter):
     max_page=max(0,(len(items)-1)//PAGE_SIZE); page=min(max(page,0),max_page); start=page*PAGE_SIZE; rows=items[start:start+PAGE_SIZE]
@@ -383,7 +386,7 @@ def get_events(api, uid):
         for item in api.quizzes(uid):
             for f,l in (("timeopen","فتح اختبار"),("timeclose","إغلاق اختبار")):
                 d=item.get(f,0)
-                if d: events.append({"id":f"quiz_{item['id']}_{f}","name":item_name(item),"course":item["course_name"],"deadline":d,"type":l})
+                if d: events.append({"id":f"quiz_{item['id']}_{f}","name":item_name(item),"course":item.get("course_name","مادة"),"deadline":d,"type":l})
     except MoodleError: errors.append("الاختبارات")
     return sorted(events, key=lambda x: x["deadline"]), errors
 
@@ -483,7 +486,7 @@ async def dispatch(query, context, tg_id):
     if data=="confirm_unlink":
         await asyncio.to_thread(unlink_user, tg_id); context.user_data.clear()
         await query.edit_message_text("✅ *تم فك الربط بنجاح.*", parse_mode="Markdown")
-        await asyncio.sleep(5)
+        await asyncio.sleep(2)
         text,kb=main_menu(None)
         await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown")
         return
@@ -498,15 +501,12 @@ async def dispatch(query, context, tg_id):
     elif data.startswith("r:"): kind=data[2:]
     else: kind=data
 
-    # ---------- تفاصيل ملف / محاضرة ----------
     if data.startswith("file_"):
-        # file_<course_id>_<index>
         try:
             _, cid_str, idx_str = data.split("_")
             cid=int(cid_str); idx=int(idx_str)
             mods_cache = context.user_data.get(f"mods_{cid}", [])
             if not mods_cache:
-                # جيبهم من جديد
                 sections = await asyncio.to_thread(api.content, cid)
                 mods_cache=[]
                 for sec in sections:
@@ -520,35 +520,24 @@ async def dispatch(query, context, tg_id):
                 modname = mod.get("modname","")
                 url = mod.get("url","")
                 desc = escape_md(mod.get("description",""))
-                # نوع الملف
                 if modname=="resource":
-                    typ="📄 ملف / محاضرة"
-                    extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
+                    typ="📄 ملف / محاضرة"; extra="اضغط الزر بالأسفل لفتح الملف وتحميله."
                 elif modname in ["url"]:
-                    typ="🔗 رابط"
-                    extra="هذا رابط خارجي للمحاضرة."
+                    typ="🔗 رابط"; extra="هذا رابط خارجي للمحاضرة."
                 elif "video" in str(modname).lower() or "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower():
-                    typ="🎥 فيديو توضيحي"
-                    extra="هذه المحاضرة فيها فيديو توضيحي، اضغط لفتحه."
+                    typ="🎥 فيديو توضيحي"; extra="هذه المحاضرة فيها فيديو توضيحي، اضغط لفتحه."
                 elif modname=="quiz":
-                    typ="⏱ اختبار"
-                    extra="هذا اختبار، اضغط لفتحه."
+                    typ="⏱ اختبار"; extra="هذا اختبار، اضغط لفتحه."
                 elif modname=="assign":
-                    typ="📝 واجب"
-                    extra="هذا واجب، اضغط لفتحه."
+                    typ="📝 واجب"; extra="هذا واجب، اضغط لفتحه."
                 elif modname=="forum":
-                    typ="💬 منتدى"
-                    extra="هذا منتدى النقاش للمادة."
+                    typ="💬 منتدى"; extra="هذا منتدى النقاش للمادة."
                 elif modname=="folder":
-                    typ="📁 مجلد ملفات"
-                    extra="هذا مجلد فيه عدة ملفات للمحاضرة."
+                    typ="📁 مجلد ملفات"; extra="هذا مجلد فيه عدة ملفات للمحاضرة."
                 elif modname=="page":
-                    typ="📖 صفحة"
-                    extra="هذه صفحة شرح للمحاضرة."
+                    typ="📖 صفحة"; extra="هذه صفحة شرح للمحاضرة."
                 else:
-                    typ="📚 محتوى"
-                    extra="اضغط لفتح المحتوى."
-                # هل فيه فيديو؟ بندور بالوصف والرابط
+                    typ="📚 محتوى"; extra="اضغط لفتح المحتوى."
                 has_video = "youtube" in url.lower() or "youtu" in url.lower() or "vimeo" in url.lower() or "video" in str(modname).lower()
                 text = f"📄 *تفاصيل المحاضرة*\n━━━━━━━━━━━━━━━━━\n\n📌 *الاسم:* {name}\n\n📁 *القسم:* {sec}\n\n*النوع:* {typ}\n\n"
                 if desc:
@@ -565,9 +554,40 @@ async def dispatch(query, context, tg_id):
                 btns.append(back_button())
                 await query.edit_message_text(text, reply_markup=K(btns), parse_mode="Markdown")
                 return
-        except Exception as e:
+        except:
             await query.edit_message_text("⚠️ تعذر فتح تفاصيل الملف.", reply_markup=back_menu())
             return
+
+    # ---------- اختباراتي: أول المواد، بعدين اختبارات المادة ----------
+    if data=="quizzes":
+        courses = await asyncio.to_thread(api.courses, uid)
+        def fmt(c): return (f"*{escape_md(item_name(c))}*\n   اضغط لعرض اختبارات المادة", B(escape_md(item_name(c))[:50], callback_data=f"qcourse_{c['id']}"))
+        text,kb=paginate(courses, page, "quizzes", "⏱ اختباراتي - اختر المادة", fmt)
+        await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
+
+    if data.startswith("qcourse_"):
+        qcid=int(data.replace("qcourse_",""))
+        courses = await asyncio.to_thread(api.courses, uid)
+        cname = next((c.get("fullname","مادة") for c in courses if c["id"]==qcid), "مادة")
+        quizzes = await asyncio.to_thread(api.quizzes_for_course, qcid)
+        context.user_data[f"quizzes_{qcid}"]=quizzes
+        if not quizzes:
+            await query.edit_message_text(f"⏱ *اختبارات المادة*\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\nلا توجد اختبارات لهذه المادة حالياً.", reply_markup=K([[B("↩ العودة للمواد", callback_data="quizzes")], back_button()]), parse_mode="Markdown")
+            return
+        text=f"⏱ *اختبارات المادة* ({len(quizzes)})\n━━━━━━━━━━━━━━━━━\n\n📚 *المادة:* {escape_md(cname)}\n\n"
+        btns=[]
+        for i,q in enumerate(quizzes,1):
+            qname=escape_md(q.get("name",""))
+            # الحالة
+            st=q.get("status","available")
+            st_txt={"ended":"🔴 انتهى","not_started":"🟡 لم يبدأ","open":"🟢 شغال الآن","available":"⚪ متاح"}.get(st,"⚪ متاح")
+            # موعد الإضافة = timecreated أو timeopen
+            added=q.get("timecreated") or q.get("timeopen") or 0
+            text+=f"{i}. *{qname}*\n   📅 *موعد الإضافة:* {format_date(added)}\n   🟢 *الفتح:* {format_date(q.get('timeopen'))}\n   🔴 *الانتهاء:* {format_date(q.get('timeclose'))}\n   *الحالة:* {st_txt}\n\n"
+            if q.get("coursemodule"):
+                btns.append([B(f"⏱ {escape_md(q.get('name',''))[:45]}", url=f"{MOODLE}/mod/quiz/view.php?id={int(q['coursemodule'])}")])
+        btns.append([B("↩ العودة للمواد", callback_data="quizzes")]); btns.append(back_button())
+        await query.edit_message_text(text[:4000], reply_markup=K(btns), parse_mode="Markdown"); return
 
     await query.edit_message_text("⏳ جاري جلب البيانات من Moodle...")
     cache=context.user_data.setdefault("cache", {})
@@ -577,10 +597,10 @@ async def dispatch(query, context, tg_id):
         if refresh or k not in cache or time.monotonic()-cache[k][0]>120:
             res=await asyncio.to_thread(fn); cache[k]=(time.monotonic(), res)
         return cache[k][1]
-    if kind in ("courses","grades"):
-        courses=await load("courses", lambda: api.courses(uid)); prefix="c" if kind=="courses" else "g"
-        def fmt(c): return (f"*{escape_md(item_name(c))}*", B(escape_md(item_name(c))[:50], callback_data=f"{prefix}_{c['id']}"))
-        text,kb=paginate(courses, page, kind, "📚 موادي" if kind=="courses" else "📊 اختر المادة", fmt)
+    if kind in ("courses",):
+        courses=await load("courses", lambda: api.courses(uid))
+        def fmt(c): return (f"*{escape_md(item_name(c))}*", B(escape_md(item_name(c))[:50], callback_data=f"c_{c['id']}"))
+        text,kb=paginate(courses, page, kind, "📚 موادي", fmt)
     elif kind.startswith("c_"):
         cid=int(kind[2:]); courses=await asyncio.to_thread(api.courses, uid)
         if cid not in {c["id"] for c in courses}: raise MoodleError("المادة غير متاحة لحسابك.")
@@ -591,20 +611,14 @@ async def dispatch(query, context, tg_id):
                 if not mod.get("visible",1) or not mod.get("uservisible",True): continue
                 mods.append({**mod,"section":sec.get("name","")})
         context.user_data[f"mods_{cid}"]=mods
-        def fmt_with_idx(item_idx_mod):
-            # paginate بيبعت item واحد، بنحتاج الـ index الحقيقي
-            return None
-        # بناء يدوي عشان نحفظ الـ index
         max_page=max(0,(len(mods)-1)//PAGE_SIZE); page2=min(max(page,0),max_page); start=page2*PAGE_SIZE; rows=mods[start:start+PAGE_SIZE]
         text=f"*📖 المحاضرات ومحتوى المادة* ({len(mods)})\n━━━━━━━━━━━━━━━━━\n\n"
         buttons=[]
-        for idx, mod in enumerate(rows, start+1):
-            global_idx = start + (idx-start-1)
-            # الصح: global index = start + position
-            real_idx = start + (idx - start - 1) if False else (start + rows.index(mod))
+        for pos, mod in enumerate(rows):
+            real_idx = start + pos
             icons={"resource":"📄","url":"🔗","assign":"📝","quiz":"⏱","folder":"📁","page":"📖","forum":"💬","video":"🎥"}
             ic=icons.get(mod.get("modname"),"📚"); name=escape_md(mod.get("name",""))
-            text+=f"{idx}. {ic} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n\n"
+            text+=f"{start+pos+1}. {ic} *{name}*\n   📁 {escape_md(mod.get('section',''))}\n\n"
             buttons.append([B(f"{ic} {escape_md(mod.get('name',''))[:45]}", callback_data=f"file_{cid}_{real_idx}")])
         if not rows: text+="لا توجد بيانات متاحة حالياً.\n"
         text+=f"\n*الصفحة {page2+1} من {max_page+1}*"
@@ -617,7 +631,6 @@ async def dispatch(query, context, tg_id):
         await query.edit_message_text(text[:4000], reply_markup=kb, parse_mode="Markdown"); return
     elif kind=="assign":
         assigns=await load(kind, lambda: api.assignments(uid))
-        # ترتيب: اللي موعده قريب أول
         assigns=sorted(assigns, key=lambda x: (x.get("duedate") or 10**12))
         context.user_data["assigns_cache"]=assigns
         def fmt(item):
@@ -633,7 +646,6 @@ async def dispatch(query, context, tg_id):
     elif kind.startswith("a_"):
         aid=int(kind[2:]); assigns=context.user_data.get("assigns_cache") or await asyncio.to_thread(api.assignments, uid); item=next((a for a in assigns if a["id"]==aid),None)
         if not item:
-            # جرب جيبه من جديد
             assigns2=await asyncio.to_thread(api.assignments, uid); item=next((a for a in assigns2 if a["id"]==aid),None)
         if not item: raise MoodleError("الواجب غير متاح.")
         d=item.get("duedate",0); st_raw=item.get("status","new")
@@ -643,7 +655,6 @@ async def dispatch(query, context, tg_id):
         if d and d < time.time() and st_raw!="submitted":
             text+=f"\n\n🔴 *انتهى موعد التسليم*"
         elif d:
-            # كم باقي
             diff = d - time.time()
             if diff>0:
                 days=int(diff//86400); hours=int((diff%86400)//3600)
@@ -652,22 +663,6 @@ async def dispatch(query, context, tg_id):
         if item.get("cmid"): btns.append([B("🌐 فتح الواجب", url=f"{MOODLE}/mod/assign/view.php?id={int(item['cmid'])}")])
         btns.append([B("↩ العودة للواجبات", callback_data="assign")]); btns.append(back_button()); kb=K(btns)
         await query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown"); return
-    elif kind=="quizzes":
-        quizzes=await load(kind, lambda: api.quizzes(uid))
-        def fmt(item):
-            now=time.time(); op=item.get("timeopen",0); cl=item.get("timeclose",0)
-            st="🔴 انتهى الموعد" if cl and cl<now else ("🟡 لم يبدأ الموعد" if op and op>now else "🟢 ضمن الموعد المحدد")
-            line=f"*{escape_md(item_name(item))}*\n   📚 *المادة:* {escape_md(item['course_name'])}\n   🟢 *الفتح:* {format_date(op)}\n   🔴 *الإغلاق:* {format_date(cl)}\n   {st}"
-            cmid=item.get("coursemodule"); btn=B("⏱ "+escape_md(item_name(item))[:42], url=f"{MOODLE}/mod/quiz/view.php?id={int(cmid)}") if cmid else None
-            return line,btn
-        text,kb=paginate(quizzes, page, kind, "⏱ اختباراتي", fmt)
-    elif kind.startswith("g_"):
-        cid=int(kind[2:]); courses=await asyncio.to_thread(api.courses, uid)
-        if cid not in {c["id"] for c in courses}: raise MoodleError("المادة غير متاحة لحسابك.")
-        grades=await load(kind, lambda: api.grades(cid, uid))
-        def fmt(item):
-            return (f"*{escape_md(item.get('itemname') or 'المجموع')}*\n   📊 *العلامة:* {escape_md(item.get('gradeformatted') or '—')} / {escape_md(item.get('grademaxformatted') or '—')}", None)
-        text,kb=paginate(grades, page, kind, "📊 علاماتي", fmt)
     elif kind=="calendar":
         events,errors=await load(kind, lambda: get_events(api, uid)); events=[e for e in events if e["deadline"]>=time.time()]
         def fmt(item): return (f"*{escape_md(item['type'])}:* {escape_md(item['name'])}\n   📚 *المادة:* {escape_md(item['course'])}\n   📅 *الموعد:* {format_date(item['deadline'])}", None)
