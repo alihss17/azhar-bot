@@ -435,7 +435,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prompt_id=context.user_data.get("prompt_id")
     if step=="wait_username":
         context.user_data["username"]=text; context.user_data["step"]="wait_password"
-        await asyncio.sleep(0.3)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=update.message.message_id)
         except:
@@ -450,7 +449,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="wait_password":
         username=context.user_data.get("username"); password=text
         msg_id = update.message.message_id
-        await asyncio.sleep(0.3)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except:
