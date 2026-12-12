@@ -1788,3 +1788,1061 @@ async def handle_admin_message(
     )
 
     return True
+    # ==========================================
+# AZHAR ADVANCED ADMIN
+# ==========================================
+
+import secrets
+import account_control as ac
+import support
+
+from database import _delete_user_data
+
+_previous_admin_callback = handle_admin_callback
+_previous_admin_message = handle_admin_message
+
+ADMIN_PAGE_SIZE = 10
+
+
+# ==========================================
+# ADMIN DASHBOARD
+# ==========================================
+
+async def show_admin(context, admin_id):
+
+    require_admin(admin_id)
+
+    context.user_data.pop("admin_step", None)
+    context.user_data.pop("admin_draft", None)
+
+    stats = await asyncio.to_thread(
+        get_admin_stats,
+        admin_id
+    )
+
+    support_stats = await asyncio.to_thread(
+        support.get_support_stats,
+        admin_id
+    )
+
+    text = (
+        "🛡 لوحة الإدارة\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"👥 الطلاب المسجلون: {stats['users']}\n\n"
+        f"🚫 حظر تيليجرام: {stats['blocked']}\n\n"
+        f"📩 طلبات دعم جديدة: {support_stats['open']}\n\n"
+        "اختر القسم المطلوب."
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K([
+            [
+                B(
+                    "👥 إدارة الطلاب",
+                    callback_data="admin_users"
+                )
+            ],
+            [
+                B(
+                    "🔎 البحث عن طالب",
+                    callback_data="admin_search"
+                )
+            ],
+            [
+                B(
+                    f"🎧 الدعم ({support_stats['open']})",
+                    callback_data="asup_menu"
+                )
+            ],
+            [
+                B(
+                    "📢 إرسال الرسائل",
+                    callback_data="admin_broadcast"
+                )
+            ],
+            [
+                B(
+                    "🚫 حظر الحسابات والربط",
+                    callback_data="mod_ac_list_0"
+                )
+            ],
+            [
+                B(
+                    "📊 الإحصائيات",
+                    callback_data="admin_stats"
+                ),
+                B(
+                    "📈 نشاط الطلاب",
+                    callback_data="admin_activity"
+                )
+            ],
+            [
+                B(
+                    "📋 سجل الإرسال",
+                    callback_data="admin_history"
+                )
+            ],
+            [
+                B(
+                    "⚙️ إدارة الخصائص",
+                    callback_data="admin_features"
+                )
+            ],
+            [
+                B(
+                    "🛠 الصيانة",
+                    callback_data="admin_maintenance"
+                ),
+                B(
+                    "⚡ حالة النظام",
+                    callback_data="admin_status"
+                )
+            ],
+            [
+                B(
+                    "⚠️ سجل الأخطاء",
+                    callback_data="admin_errors"
+                )
+            ],
+            [
+                B(
+                    "🏠 الرئيسية",
+                    callback_data="home"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# ADVANCED USER SEARCH
+# ==========================================
+
+def get_users(admin_id, search="", page=0):
+
+    students, total, page, maximum = (
+        ac.search_students(
+            admin_id,
+            search,
+            page
+        )
+    )
+
+    for student in students:
+
+        student["blocked"] = any([
+            student["telegram_blocked"],
+            student["moodle_blocked"],
+            student["pair_blocked"]
+        ])
+
+    return students, total, page, maximum
+
+
+async def show_users(
+    context,
+    admin_id,
+    page=0
+):
+
+    require_admin(admin_id)
+
+    search = context.user_data.get(
+        "admin_search", ""
+    )
+
+    users, total, page, maximum = (
+        await asyncio.to_thread(
+            get_users,
+            admin_id,
+            search,
+            page
+        )
+    )
+
+    text = (
+        "👥 إدارة الطلاب\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"عدد النتائج: {total}\n"
+        f"الصفحة: {page + 1}/{maximum + 1}\n\n"
+    )
+
+    if search:
+
+        text += f"🔎 البحث: {search[:100]}\n\n"
+
+    rows = []
+
+    for user in users:
+
+        name = str(
+            user["fullname"] or "طالب"
+        )[:70]
+
+        number = (
+            user["university_number"]
+            or "غير متوفر"
+        )
+
+        status = (
+            "🚫" if user["blocked"]
+            else "🟢"
+        )
+
+        text += (
+            f"{status} {name}\n"
+            f"🎓 {number}\n\n"
+        )
+
+        rows.append([
+            B(
+                f"{status} {name[:45]}",
+                callback_data=(
+                    f"admin_info_{user['telegram_id']}"
+                )
+            )
+        ])
+
+    if not users:
+
+        text += "لا توجد نتائج."
+
+    nav = []
+
+    if page > 0:
+
+        nav.append(
+            B(
+                "◀ السابق",
+                callback_data=(
+                    f"admin_page_{page - 1}"
+                )
+            )
+        )
+
+    if page < maximum:
+
+        nav.append(
+            B(
+                "التالي ▶",
+                callback_data=(
+                    f"admin_page_{page + 1}"
+                )
+            )
+        )
+
+    if nav:
+        rows.append(nav)
+
+    rows.extend([
+        [
+            B(
+                "🔎 البحث",
+                callback_data="admin_search"
+            ),
+            B(
+                "🔄 عرض الجميع",
+                callback_data="admin_users"
+            )
+        ],
+        [
+            B(
+                "↩ لوحة الإدارة",
+                callback_data="admin"
+            )
+        ]
+    ])
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# STUDENT INFORMATION
+# ==========================================
+
+def get_advanced_user_details(
+    admin_id,
+    target_id
+):
+
+    require_admin(admin_id)
+
+    student = ac.get_student(
+        admin_id,
+        target_id
+    )
+
+    if not student:
+        return None
+
+    old_details = get_user_details(
+        admin_id,
+        target_id
+    ) or {}
+
+    student.update(old_details)
+
+    from moderation import get_active_block
+
+    student["telegram_block"] = (
+        get_active_block(target_id)
+    )
+
+    restrictions = ac.get_active_restrictions(
+        admin_id,
+        student["moodle_id"]
+    )
+
+    student["restrictions"] = [
+        item for item in restrictions
+
+        if item["scope"] == "moodle"
+
+        or (
+            item["scope"] == "pair"
+            and item["telegram_id"] == target_id
+        )
+    ]
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM support_tickets
+
+            WHERE telegram_id = %s
+        """, (target_id,))
+
+        student["tickets"] = (
+            cur.fetchone()["total"]
+        )
+
+    return student
+
+
+async def show_user_details(
+    context,
+    admin_id,
+    target_id
+):
+
+    require_admin(admin_id)
+
+    student = await asyncio.to_thread(
+        get_advanced_user_details,
+        admin_id,
+        target_id
+    )
+
+    if not student:
+
+        await render(
+            context,
+            admin_id,
+            "الحساب غير موجود.",
+            admin_back()
+        )
+
+        return
+
+    username = student.get(
+        "telegram_username"
+    )
+
+    number = (
+        student.get("university_number")
+        or "غير متوفر"
+    )
+
+    text = (
+        "👤 معلومات الطالب\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الاسم: {student['fullname'][:150]}\n\n"
+
+        f"الرقم الجامعي: {number}\n\n"
+
+        f"Telegram ID: {target_id}\n\n"
+
+        f"المستخدم: "
+        f"{'@' + username if username else 'غير متوفر'}\n\n"
+
+        f"📚 المحتوى المنجز: "
+        f"{student.get('completed', 0)}\n\n"
+
+        f"⏱ ساعات الدراسة: "
+        f"{round(student.get('minutes', 0) / 60, 1)}\n\n"
+
+        f"📩 طلبات الدعم: "
+        f"{student['tickets']}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "حالة الحظر:\n\n"
+    )
+
+    tg_block = student["telegram_block"]
+
+    text += (
+        "تيليجرام: "
+        + (
+            "محظور 🚫"
+            if tg_block
+            else "غير محظور ✅"
+        )
+        + "\n\n"
+    )
+
+    restrictions = student["restrictions"]
+
+    for scope, label in (
+        ("moodle", "الحساب الجامعي"),
+        ("pair", "الربط بين الحسابين")
+    ):
+
+        restriction = next(
+            (
+                item for item in restrictions
+                if item["scope"] == scope
+            ),
+            None
+        )
+
+        if restriction:
+
+            text += (
+                f"{label}: محظور 🚫\n"
+
+                f"المدة: "
+                f"{ac.format_remaining(restriction['expires_at'])}\n\n"
+            )
+
+        else:
+
+            text += (
+                f"{label}: غير محظور ✅\n\n"
+            )
+
+    rows = [
+        [
+            B(
+                "💬 إرسال رسالة",
+                callback_data=(
+                    f"admin_msg_{target_id}"
+                )
+            )
+        ]
+    ]
+
+    if username:
+
+        import re
+
+        if re.fullmatch(
+            r"[A-Za-z0-9_]{5,32}",
+            username
+        ):
+
+            rows.append([
+                B(
+                    "📱 التواصل عبر تيليجرام",
+                    url=f"https://t.me/{username}"
+                )
+            ])
+
+    if not is_admin(target_id):
+
+        rows.extend([
+            [
+                B(
+                    "🚫 إدارة الحظر",
+                    callback_data=(
+                        f"mod_ac_pick_{target_id}"
+                    )
+                )
+            ],
+            [
+                B(
+                    "🔓 فك ربط الحساب",
+                    callback_data=(
+                        f"admin_ac_unlink_{target_id}"
+                    )
+                )
+            ]
+        ])
+
+    rows.extend([
+        [
+            B(
+                f"📩 طلبات الدعم ({student['tickets']})",
+                callback_data=(
+                    f"admin_ac_tickets_{target_id}"
+                )
+            )
+        ],
+        [
+            B(
+                "📋 سجل حظر تيليجرام",
+                callback_data=(
+                    f"mod_history_{target_id}"
+                )
+            )
+        ],
+        [
+            B(
+                "📂 سجل حظر الحساب الجامعي",
+                callback_data=(
+                    f"mod_ac_history_{student['moodle_id']}"
+                )
+            )
+        ],
+        [
+            B(
+                "🔄 تحديث",
+                callback_data=(
+                    f"admin_info_{target_id}"
+                )
+            )
+        ],
+        [
+            B(
+                "↩ إدارة الطلاب",
+                callback_data="admin_users"
+            )
+        ],
+        [
+            B(
+                "🛡 لوحة الإدارة",
+                callback_data="admin"
+            )
+        ]
+    ])
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# ADMIN ACCOUNT UNLINK
+# ==========================================
+
+def admin_unlink_account(
+    admin_id,
+    target_id,
+    expected_moodle_id
+):
+
+    require_admin(admin_id)
+
+    if is_admin(target_id):
+
+        raise ValueError(
+            "لا يمكن فك ربط حساب الإدارة."
+        )
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT pg_advisory_xact_lock(
+                %s::BIGINT
+            )
+        """, (target_id,))
+
+        cur.execute("""
+            SELECT
+                telegram_id,
+                moodle_id,
+                fullname,
+                university_number
+
+            FROM users
+
+            WHERE telegram_id = %s
+
+            FOR UPDATE
+        """, (target_id,))
+
+        student = cur.fetchone()
+
+        if not student:
+            return None
+
+        if (
+            student["moodle_id"]
+            != expected_moodle_id
+        ):
+
+            raise ValueError(
+                "تم تغيير ربط الحساب. "
+                "افتح معلومات الطالب مجدداً."
+            )
+
+        student = dict(student)
+
+        _delete_user_data(
+            cur,
+            target_id
+        )
+
+        cur.execute("""
+            INSERT INTO admin_audit (
+                admin_id,
+                action,
+                details,
+                created_at
+            )
+
+            VALUES (%s, %s, %s, %s)
+        """, (
+            admin_id,
+            "admin_unlink",
+            (
+                f"telegram_id={target_id};"
+                f"moodle_id={expected_moodle_id}"
+            ),
+            int(time.time())
+        ))
+
+    return student
+
+
+# ==========================================
+# UNLINK CONFIRMATION
+# ==========================================
+
+async def ask_admin_unlink(
+    context,
+    admin_id,
+    target_id
+):
+
+    require_admin(admin_id)
+
+    if is_admin(target_id):
+
+        await render(
+            context,
+            admin_id,
+            "لا يمكن فك ربط حساب الإدارة.",
+            admin_back()
+        )
+
+        return
+
+    student = await asyncio.to_thread(
+        ac.get_student,
+        admin_id,
+        target_id
+    )
+
+    if not student:
+
+        await render(
+            context,
+            admin_id,
+            "الحساب غير موجود.",
+            admin_back()
+        )
+
+        return
+
+    nonce = secrets.token_hex(6)
+
+    context.user_data["admin_draft"] = {
+        "action": "unlink",
+        "target_id": target_id,
+        "moodle_id": student["moodle_id"],
+        "nonce": nonce,
+        "created": time.monotonic()
+    }
+
+    text = (
+        "⚠️ فك ربط الحساب\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الطالب: {student['fullname'][:150]}\n\n"
+
+        f"الرقم الجامعي: "
+        f"{student.get('university_number') or 'غير متوفر'}\n\n"
+
+        "سيتم حذف جلسة الربط والبيانات "
+        "الدراسية المرتبطة بها.\n\n"
+
+        "سيصبح الحساب الجامعي متاحاً "
+        "للربط مجدداً إذا لم يكن محظوراً.\n\n"
+
+        "إذا كان الحساب مسروقاً، طبّق حظر "
+        "الربط بين الحسابين أولاً.\n\n"
+
+        "هل تريد المتابعة؟"
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K([
+            [
+                B(
+                    "✅ تأكيد فك الربط",
+                    callback_data=(
+                        f"admin_ac_do_{nonce}"
+                    )
+                )
+            ],
+            [
+                B(
+                    "❌ إلغاء",
+                    callback_data=(
+                        f"admin_info_{target_id}"
+                    )
+                )
+            ]
+        ])
+    )
+
+
+async def confirm_admin_unlink(
+    context,
+    admin_id,
+    nonce
+):
+
+    require_admin(admin_id)
+
+    draft = context.user_data.get(
+        "admin_draft"
+    )
+
+    if not draft:
+        return
+
+    if (
+        draft.get("action") != "unlink"
+        or draft.get("nonce") != nonce
+    ):
+        return
+
+    if (
+        time.monotonic()
+        - draft["created"] > 300
+    ):
+
+        context.user_data.pop(
+            "admin_draft", None
+        )
+
+        await render(
+            context,
+            admin_id,
+            "انتهت مهلة التأكيد.",
+            admin_back()
+        )
+
+        return
+
+    context.user_data.pop(
+        "admin_draft", None
+    )
+
+    try:
+
+        student = await asyncio.to_thread(
+            admin_unlink_account,
+            admin_id,
+            draft["target_id"],
+            draft["moodle_id"]
+        )
+
+    except ValueError as error:
+
+        await render(
+            context,
+            admin_id,
+            f"⚠️ {error}",
+            admin_back()
+        )
+
+        return
+
+    if not student:
+
+        await render(
+            context,
+            admin_id,
+            "الحساب غير مرتبط حالياً.",
+            admin_back()
+        )
+
+        return
+
+    target_id = draft["target_id"]
+
+    # Invalidate the student's temporary cache.
+
+    student_data = (
+        context.application.user_data.get(
+            target_id
+        )
+    )
+
+    if student_data is not None:
+
+        student_data.pop(
+            "moodle_cache", None
+        )
+
+    delivered = True
+
+    try:
+
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=(
+                "🔓 تم فك ربط حسابك الجامعي "
+                "بواسطة الإدارة.\n\n"
+
+                "يمكنك التواصل مع الدعم "
+                "للاستفسار."
+            ),
+            reply_markup=K([
+                [
+                    B(
+                        "🎧 الدعم والمساعدة",
+                        callback_data="sup_menu"
+                    )
+                ]
+            ])
+        )
+
+    except Exception:
+
+        delivered = False
+
+    text = (
+        "✅ تم فك ربط الحساب.\n\n"
+        f"الطالب: {student['fullname'][:150]}"
+    )
+
+    if not delivered:
+
+        text += (
+            "\n\nتعذر إرسال إشعار للطالب."
+        )
+
+    await render(
+        context,
+        admin_id,
+        text,
+        admin_back()
+    )
+
+
+# ==========================================
+# ADVANCED ADMIN CALLBACK ROUTER
+# ==========================================
+
+async def handle_admin_callback(
+    update,
+    context
+):
+
+    query = update.callback_query
+
+    if not query:
+        return False
+
+    data = query.data or ""
+
+    custom = (
+        data == "admin_search"
+        or data.startswith("admin_ac_")
+    )
+
+    if not custom:
+
+        context.user_data.pop(
+            "admin_draft", None
+        )
+
+        return await _previous_admin_callback(
+            update,
+            context
+        )
+
+    if not authorized(update):
+
+        await query.answer(
+            "غير مصرح لك.",
+            show_alert=True
+        )
+
+        return True
+
+    admin_id = update.effective_user.id
+
+    await query.answer()
+
+    if data == "admin_search":
+
+        context.user_data.pop(
+            "admin_draft", None
+        )
+
+        context.user_data["admin_step"] = (
+            "advanced_search"
+        )
+
+        await render(
+            context,
+            admin_id,
+            (
+                "🔎 البحث عن طالب\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+
+                "أدخل إحدى البيانات التالية:\n\n"
+
+                "• الاسم أو جزء منه\n"
+                "• الرقم الجامعي\n"
+                "• Telegram ID\n"
+                "• اسم المستخدم @username"
+            ),
+            K([
+                [
+                    B(
+                        "❌ إلغاء",
+                        callback_data="admin_users"
+                    )
+                ]
+            ])
+        )
+
+    elif data.startswith("admin_ac_unlink_"):
+
+        target_id = int(
+            data.removeprefix(
+                "admin_ac_unlink_"
+            )
+        )
+
+        await ask_admin_unlink(
+            context,
+            admin_id,
+            target_id
+        )
+
+    elif data.startswith("admin_ac_do_"):
+
+        nonce = data.removeprefix(
+            "admin_ac_do_"
+        )
+
+        await confirm_admin_unlink(
+            context,
+            admin_id,
+            nonce
+        )
+
+    elif data.startswith("admin_ac_tickets_"):
+
+        target_id = int(
+            data.removeprefix(
+                "admin_ac_tickets_"
+            )
+        )
+
+        support.clear_support_flow(context)
+
+        context.user_data["support_search"] = (
+            str(target_id)
+        )
+
+        await support.show_ticket_list(
+            context,
+            admin_id,
+            "search",
+            0,
+            True
+        )
+
+    return True
+
+
+# ==========================================
+# ADVANCED ADMIN TEXT SEARCH
+# ==========================================
+
+async def handle_admin_message(
+    update,
+    context
+):
+
+    if not authorized(update):
+        return False
+
+    if (
+        context.user_data.get("admin_step")
+        != "advanced_search"
+    ):
+
+        return await _previous_admin_message(
+            update,
+            context
+        )
+
+    if not update.message:
+        return False
+
+    admin_id = update.effective_user.id
+
+    search = (
+        update.message.text or ""
+    ).strip()[:100]
+
+    if not search:
+
+        await render(
+            context,
+            admin_id,
+            "أدخل بيانات البحث كنص.",
+            admin_back()
+        )
+
+        return True
+
+    context.user_data["admin_search"] = search
+
+    context.user_data.pop(
+        "admin_step", None
+    )
+
+    try:
+
+        await delete_input(
+            update,
+            context
+        )
+
+    except Exception:
+        pass
+
+    await show_users(
+        context,
+        admin_id,
+        0
+    )
+
+    return True
