@@ -1,19 +1,11 @@
 import time
-import uuid
 import asyncio
 import logging
-import re
 
 from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton as B
 from telegram import InlineKeyboardMarkup as K
-
-from telegram.error import (
-    Forbidden,
-    RetryAfter,
-    TelegramError
-)
 
 from config import Config
 from database import database
@@ -40,7 +32,6 @@ from interface import (
 logger = logging.getLogger(__name__)
 
 ADMIN_PAGE_SIZE = 8
-SEND_DELAY = 0.15
 
 
 # ==========================================
@@ -99,14 +90,17 @@ def init_admin():
 
             VALUES
                 ('maintenance', '0'),
-                ('ai_paused', '0')
+                ('ai_paused', '0'),
+                ('radar_enabled', '1')
 
             ON CONFLICT DO NOTHING
         """)
 
         cur.execute("""
             UPDATE admin_broadcasts
+
             SET status = 'interrupted'
+
             WHERE status = 'running'
         """)
 
@@ -144,12 +138,14 @@ def authorized(update):
 def admin_back():
 
     return K([
+
         [
             B(
                 "↩ لوحة التحكم",
                 callback_data="admin"
             )
         ],
+
         back_button()
     ])
 
@@ -187,7 +183,9 @@ def get_setting(key, default="0"):
 
         cur.execute("""
             SELECT setting_value
+
             FROM admin_settings
+
             WHERE setting_key = %s
         """, (key,))
 
@@ -205,7 +203,8 @@ def set_setting(admin_id, key, value):
 
     if key not in (
         "maintenance",
-        "ai_paused"
+        "ai_paused",
+        "radar_enabled"
     ):
 
         raise ValueError(
@@ -215,7 +214,10 @@ def set_setting(admin_id, key, value):
     value = str(value)
 
     if value not in ("0", "1"):
-        raise ValueError("Invalid value")
+
+        raise ValueError(
+            "Invalid value"
+        )
 
     with database() as cur:
 
@@ -230,18 +232,29 @@ def set_setting(admin_id, key, value):
             ON CONFLICT (setting_key)
 
             DO UPDATE SET
+
                 setting_value =
-                EXCLUDED.setting_value
+                    EXCLUDED.setting_value
         """, (
             key,
             value
         ))
 
-    audit(
-        admin_id,
-        "setting_changed",
-        f"{key}={value}"
-    )
+        cur.execute("""
+            INSERT INTO admin_audit (
+                admin_id,
+                action,
+                details,
+                created_at
+            )
+
+            VALUES (%s, %s, %s, %s)
+        """, (
+            admin_id,
+            "setting_changed",
+            f"{key}={value}",
+            int(time.time())
+        ))
 
 
 def maintenance_enabled():
@@ -258,8 +271,16 @@ def ai_paused():
     ) == "1"
 
 
+def radar_enabled():
+
+    return get_setting(
+        "radar_enabled",
+        "1"
+    ) == "1"
+
+
 # ==========================================
-# BLOCK / UNBLOCK
+# ACTIVE BLOCK CHECK
 # ==========================================
 
 def is_blocked(tg_id):
@@ -268,64 +289,13 @@ def is_blocked(tg_id):
 
         cur.execute("""
             SELECT 1
-            FROM admin_blocks
+
+            FROM active_admin_blocks
+
             WHERE telegram_id = %s
         """, (tg_id,))
 
         return cur.fetchone() is not None
-
-
-def block_user(admin_id, target_id):
-
-    require_admin(admin_id)
-
-    if is_admin(target_id):
-
-        raise ValueError(
-            "لا يمكن حظر حساب إداري."
-        )
-
-    with database() as cur:
-
-        cur.execute("""
-            INSERT INTO admin_blocks (
-                telegram_id,
-                blocked_by,
-                created_at
-            )
-
-            VALUES (%s, %s, %s)
-
-            ON CONFLICT DO NOTHING
-        """, (
-            target_id,
-            admin_id,
-            int(time.time())
-        ))
-
-    audit(
-        admin_id,
-        "user_blocked",
-        str(target_id)
-    )
-
-
-def unblock_user(admin_id, target_id):
-
-    require_admin(admin_id)
-
-    with database() as cur:
-
-        cur.execute("""
-            DELETE FROM admin_blocks
-            WHERE telegram_id = %s
-        """, (target_id,))
-
-    audit(
-        admin_id,
-        "user_unblocked",
-        str(target_id)
-    )
 
 
 # ==========================================
@@ -343,6 +313,7 @@ def set_announcement_preference(
 
             cur.execute("""
                 DELETE FROM admin_opt_out
+
                 WHERE telegram_id = %s
             """, (tg_id,))
 
@@ -354,7 +325,9 @@ def set_announcement_preference(
                 )
 
                 SELECT telegram_id
+
                 FROM users
+
                 WHERE telegram_id = %s
 
                 ON CONFLICT DO NOTHING
@@ -373,7 +346,9 @@ def get_users(
 
     require_admin(admin_id)
 
-    search = str(search or "")[:100]
+    search = str(
+        search or ""
+    ).strip()[:100]
 
     pattern = f"%{search}%"
 
@@ -407,16 +382,22 @@ def get_users(
 
         cur.execute("""
             SELECT
+
                 u.telegram_id,
+
                 u.fullname,
+
                 u.notifications,
 
                 EXISTS (
+
                     SELECT 1
-                    FROM admin_blocks b
+
+                    FROM active_admin_blocks b
 
                     WHERE b.telegram_id =
                         u.telegram_id
+
                 ) AS blocked
 
             FROM users u
@@ -427,9 +408,12 @@ def get_users(
                 u.telegram_id AS TEXT
             ) = %s
 
-            ORDER BY u.fullname, u.telegram_id
+            ORDER BY
+                u.fullname,
+                u.telegram_id
 
             LIMIT %s
+
             OFFSET %s
         """, (
             pattern,
@@ -443,8 +427,17 @@ def get_users(
             for row in cur.fetchall()
         ]
 
-    return users, total, page, max_page
+    return (
+        users,
+        total,
+        page,
+        max_page
+    )
 
+
+# ==========================================
+# USER DETAILS
+# ==========================================
 
 def get_user_details(
     admin_id,
@@ -457,13 +450,27 @@ def get_user_details(
 
         cur.execute("""
             SELECT
-                telegram_id,
-                fullname,
-                notifications
 
-            FROM users
+                u.telegram_id,
 
-            WHERE telegram_id = %s
+                u.fullname,
+
+                u.notifications,
+
+                EXISTS (
+
+                    SELECT 1
+
+                    FROM active_admin_blocks b
+
+                    WHERE b.telegram_id =
+                        u.telegram_id
+
+                ) AS blocked
+
+            FROM users u
+
+            WHERE u.telegram_id = %s
         """, (target_id,))
 
         row = cur.fetchone()
@@ -501,10 +508,6 @@ def get_user_details(
             cur.fetchone()["minutes"]
         )
 
-    user["blocked"] = is_blocked(
-        target_id
-    )
-
     return user
 
 
@@ -519,305 +522,71 @@ def get_admin_stats(admin_id):
     with database() as cur:
 
         cur.execute("""
-            SELECT COUNT(*) AS total
-            FROM users
-        """)
-
-        total_users = (
-            cur.fetchone()["total"]
-        )
-
-        cur.execute("""
-            SELECT COUNT(*) AS total
-            FROM users
-            WHERE notifications = 1
-        """)
-
-        subscribers = (
-            cur.fetchone()["total"]
-        )
-
-        cur.execute("""
-            SELECT COUNT(*) AS total
-            FROM admin_blocks
-        """)
-
-        blocked = (
-            cur.fetchone()["total"]
-        )
-
-        cur.execute("""
             SELECT
-                COUNT(*) AS campaigns,
 
-                COALESCE(
-                    SUM(success_count), 0
+                (
+                    SELECT COUNT(*)
+                    FROM users
+                ) AS users,
+
+                (
+                    SELECT COUNT(*)
+                    FROM users
+                    WHERE notifications = 1
+                ) AS subscribers,
+
+                (
+                    SELECT COUNT(*)
+                    FROM active_admin_blocks
+                ) AS blocked,
+
+                (
+                    SELECT COUNT(*)
+                    FROM admin_broadcasts
+                ) AS campaigns,
+
+                (
+                    SELECT COALESCE(
+                        SUM(success_count), 0
+                    )
+                    FROM admin_broadcasts
                 ) AS delivered,
 
-                COALESCE(
-                    SUM(failed_count), 0
-                ) AS failed
+                (
+                    SELECT COALESCE(
+                        SUM(failed_count), 0
+                    )
+                    FROM admin_broadcasts
+                ) AS failed,
 
-            FROM admin_broadcasts
+                (
+                    SELECT COUNT(*)
+                    FROM quiz_results
+                ) AS quizzes,
+
+                (
+                    SELECT COUNT(*)
+                    FROM admin_opt_out
+                ) AS opted_out
         """)
 
-        broadcasts = dict(
+        stats = dict(
             cur.fetchone()
-        )
-
-        cur.execute("""
-            SELECT COUNT(*) AS total
-            FROM quiz_results
-        """)
-
-        quizzes = (
-            cur.fetchone()["total"]
         )
 
     usage = global_usage()
 
-    return {
-        "users": total_users,
-        "subscribers": subscribers,
-        "blocked": blocked,
-        "campaigns": broadcasts["campaigns"],
-        "delivered": broadcasts["delivered"],
-        "failed": broadcasts["failed"],
-        "quizzes": quizzes,
-        "ai_used": usage["used"],
-        "ai_limit": usage["limit"]
-    }
+    stats["ai_used"] = usage["used"]
+
+    stats["ai_limit"] = usage["limit"]
+
+    return stats
 
 
 # ==========================================
-# RECIPIENTS
+# MESSAGE EXTRACTION
+# USED BY BROADCAST ENGINE
 # ==========================================
-
-def get_recipients(
-    admin_id,
-    scope,
-    selected=None
-):
-
-    require_admin(admin_id)
-
-    selected = list(
-        set(selected or [])
-    )
-
-    if scope not in (
-        "all",
-        "one",
-        "selected"
-    ):
-
-        raise ValueError(
-            "Invalid recipient scope"
-        )
-
-    if scope == "one" and len(selected) != 1:
-
-        raise ValueError(
-            "Select exactly one user"
-        )
-
-    if scope == "selected" and not selected:
-
-        return []
-
-    with database() as cur:
-
-        sql = """
-            SELECT u.telegram_id
-
-            FROM users u
-
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM admin_blocks b
-
-                WHERE b.telegram_id =
-                    u.telegram_id
-            )
-        """
-
-        params = []
-
-        if scope != "all":
-
-            sql += """
-                AND u.telegram_id = ANY(%s)
-            """
-
-            params.append(selected)
-
-        if scope != "one":
-
-            sql += """
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM admin_opt_out o
-
-                    WHERE o.telegram_id =
-                        u.telegram_id
-                )
-            """
-
-        sql += " ORDER BY u.telegram_id"
-
-        cur.execute(
-            sql,
-            tuple(params)
-        )
-
-        return [
-            row["telegram_id"]
-            for row in cur.fetchall()
-        ]
-
-
-def recipient_allowed(
-    admin_id,
-    scope,
-    target_id
-):
-
-    check_scope = (
-        "one"
-        if scope == "one"
-        else "selected"
-    )
-
-    recipients = get_recipients(
-        admin_id,
-        check_scope,
-        [target_id]
-    )
-
-    return target_id in recipients
-
-
-# ==========================================
-# BROADCAST HISTORY
-# ==========================================
-
-def create_broadcast(
-    admin_id,
-    draft
-):
-
-    require_admin(admin_id)
-
-    with database() as cur:
-
-        cur.execute("""
-            INSERT INTO admin_broadcasts (
-                request_id,
-                admin_id,
-                scope,
-                message_type,
-                recipients,
-                created_at
-            )
-
-            VALUES (
-                %s, %s, %s,
-                %s, %s, %s
-            )
-
-            ON CONFLICT (request_id)
-            DO NOTHING
-
-            RETURNING id
-        """, (
-            draft["id"],
-            admin_id,
-            draft["scope"],
-            draft["kind"],
-            len(draft["recipients"]),
-            int(time.time())
-        ))
-
-        row = cur.fetchone()
-
-        return (
-            row["id"]
-            if row else None
-        )
-
-
-def update_broadcast(
-    admin_id,
-    broadcast_id,
-    success,
-    failed,
-    status="running"
-):
-
-    require_admin(admin_id)
-
-    with database() as cur:
-
-        cur.execute("""
-            UPDATE admin_broadcasts
-
-            SET
-                success_count = %s,
-                failed_count = %s,
-                status = %s
-
-            WHERE id = %s
-
-            AND admin_id = %s
-        """, (
-            success,
-            failed,
-            status,
-            broadcast_id,
-            admin_id
-        ))
-
-
-def get_broadcast_history(admin_id):
-
-    require_admin(admin_id)
-
-    with database() as cur:
-
-        cur.execute("""
-            SELECT *
-
-            FROM admin_broadcasts
-
-            ORDER BY id DESC
-
-            LIMIT 10
-        """)
-
-        return [
-            dict(row)
-            for row in cur.fetchall()
-        ]
-
-
-# ==========================================
-# COMPOSE MESSAGE
-# ==========================================
-
-def new_draft(scope, selected=None):
-
-    return {
-        "id": uuid.uuid4().hex[:16],
-        "scope": scope,
-        "selected": selected or [],
-        "recipients": [],
-        "kind": None,
-        "text": "",
-        "file_id": None,
-        "button": None,
-        "created_at": time.time()
-    }
-
 
 def extract_message(message):
 
@@ -830,32 +599,50 @@ def extract_message(message):
     if message.photo:
 
         return {
+
             "kind": "photo",
-            "file_id": message.photo[-1].file_id,
+
+            "file_id": (
+                message.photo[-1].file_id
+            ),
+
             "text": message.caption or ""
         }
 
     if message.video:
 
         return {
+
             "kind": "video",
-            "file_id": message.video.file_id,
+
+            "file_id": (
+                message.video.file_id
+            ),
+
             "text": message.caption or ""
         }
 
     if message.document:
 
         return {
+
             "kind": "document",
-            "file_id": message.document.file_id,
+
+            "file_id": (
+                message.document.file_id
+            ),
+
             "text": message.caption or ""
         }
 
     if message.text:
 
         return {
+
             "kind": "text",
+
             "file_id": None,
+
             "text": message.text
         }
 
@@ -864,22 +651,9 @@ def extract_message(message):
     )
 
 
-def get_message_keyboard(draft):
-
-    button = draft.get("button")
-
-    if not button:
-        return None
-
-    return K([
-        [
-            B(
-                button["label"],
-                url=button["url"]
-            )
-        ]
-    ])
-
+# ==========================================
+# CUSTOM URL BUTTON
+# ==========================================
 
 def parse_button(text):
 
@@ -890,21 +664,43 @@ def parse_button(text):
         )
 
     label, url = [
+
         value.strip()
+
         for value in text.split("|", 1)
     ]
 
-    parsed = urlsplit(url)
+    try:
 
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or len(url) > 2000
-        or any(c.isspace() for c in url)
-        or "\\" in url
-    ):
+        parsed = urlsplit(url)
+
+        valid = (
+
+            parsed.scheme == "https"
+
+            and bool(parsed.hostname)
+
+            and not parsed.username
+
+            and not parsed.password
+
+            and parsed.port in (None, 443)
+
+            and len(url) <= 2000
+
+            and not any(
+                c.isspace()
+                for c in url
+            )
+
+            and "\\" not in url
+        )
+
+    except ValueError:
+
+        valid = False
+
+    if not valid:
 
         raise ValueError(
             "أدخل رابط HTTPS صالحاً."
@@ -917,16 +713,21 @@ def parse_button(text):
         )
 
     return {
+
         "label": label,
+
         "url": url
     }
 
 
 # ==========================================
-# ADMIN MAIN SCREEN
+# MAIN ADMIN DASHBOARD
 # ==========================================
 
-async def show_admin(context, admin_id):
+async def show_admin(
+    context,
+    admin_id
+):
 
     require_admin(admin_id)
 
@@ -935,15 +736,67 @@ async def show_admin(context, admin_id):
         None
     )
 
+    context.user_data.pop(
+        "admin_draft",
+        None
+    )
+
     text, keyboard = admin_menu(
         admin_id
+    )
+
+    stats = await asyncio.to_thread(
+        get_admin_stats,
+        admin_id
+    )
+
+    text = (
+        "🛡 AZHAR ADMIN\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "👑 أهلاً بك في مركز التحكم.\n\n"
+
+        f"👥 الطلاب المسجلون: "
+        f"{stats['users']}\n"
+
+        f"🚫 الحظر النشط: "
+        f"{stats['blocked']}\n"
+
+        f"📢 حملات الإرسال: "
+        f"{stats['campaigns']}\n"
+
+        f"✨ طلبات AI اليوم: "
+        f"{stats['ai_used']}/"
+        f"{stats['ai_limit']}\n\n"
+
+        f"📱 الإصدار: {Config.APP_VERSION}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "اختر العملية المطلوبة 👇"
+    )
+
+    rows = [
+        list(row)
+        for row in keyboard.inline_keyboard
+    ]
+
+    rows.insert(
+        max(0, len(rows) - 1),
+
+        [
+            B(
+                "📊 نشاط المستخدمين",
+                callback_data="admin_activity"
+            )
+        ]
     )
 
     await render(
         context,
         admin_id,
         text,
-        keyboard
+        K(rows)
     )
 
 
@@ -965,10 +818,15 @@ async def show_users(
     )
 
     users, total, page, max_page = (
+
         await asyncio.to_thread(
+
             get_users,
+
             admin_id,
+
             search,
+
             page
         )
     )
@@ -976,35 +834,48 @@ async def show_users(
     text = (
         "👥 إدارة المستخدمين\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
+
         f"عدد النتائج: {total}\n"
+
         f"الصفحة: {page + 1}/{max_page + 1}\n\n"
     )
 
     rows = []
 
     for index, user in enumerate(
+
         users,
+
         start=page * ADMIN_PAGE_SIZE + 1
     ):
 
-        name = user["fullname"][:70]
+        name = str(
+            user["fullname"] or "طالب"
+        )[:70]
 
         tg_id = user["telegram_id"]
 
         status = (
+
             "🚫"
+
             if user["blocked"]
+
             else "✅"
         )
 
         text += (
+
             f"{index}. {status} {name}\n"
+
             f"ID: {tg_id}\n\n"
         )
 
         rows.append([
+
             B(
-                f"{status} {name[:40]}",
+                f"{status} {name[:42]}",
+
                 callback_data=(
                     f"admin_info_{tg_id}"
                 )
@@ -1015,13 +886,15 @@ async def show_users(
 
         text += "لا توجد نتائج."
 
-    navigation = []
+    nav = []
 
     if page > 0:
 
-        navigation.append(
+        nav.append(
+
             B(
                 "◀ السابق",
+
                 callback_data=(
                     f"admin_page_{page - 1}"
                 )
@@ -1030,31 +903,43 @@ async def show_users(
 
     if page < max_page:
 
-        navigation.append(
+        nav.append(
+
             B(
                 "التالي ▶",
+
                 callback_data=(
                     f"admin_page_{page + 1}"
                 )
             )
         )
 
-    if navigation:
-        rows.append(navigation)
+    if nav:
+        rows.append(nav)
 
     rows.extend([
+
         [
             B(
                 "🔎 البحث عن طالب",
                 callback_data="admin_search"
             )
         ],
+
+        [
+            B(
+                "🔄 عرض جميع الطلاب",
+                callback_data="admin_users"
+            )
+        ],
+
         [
             B(
                 "↩ لوحة التحكم",
                 callback_data="admin"
             )
         ],
+
         back_button()
     ])
 
@@ -1066,15 +951,24 @@ async def show_users(
     )
 
 
+# ==========================================
+# INDIVIDUAL STUDENT SCREEN
+# ==========================================
+
 async def show_user_details(
     context,
     admin_id,
     target_id
 ):
 
+    require_admin(admin_id)
+
     user = await asyncio.to_thread(
+
         get_user_details,
+
         admin_id,
+
         target_id
     )
 
@@ -1089,9 +983,24 @@ async def show_user_details(
 
         return
 
+    # Imported here to avoid circular imports.
+
+    from moderation import (
+        get_active_block,
+        format_duration
+    )
+
+    block = await asyncio.to_thread(
+        get_active_block,
+        target_id
+    )
+
     status = (
+
         "محظور 🚫"
-        if user["blocked"]
+
+        if block
+
         else "غير محظور ✅"
     )
 
@@ -1100,223 +1009,139 @@ async def show_user_details(
         "━━━━━━━━━━━━━━━━━━\n\n"
 
         f"الاسم: {user['fullname'][:150]}\n\n"
+
         f"Telegram ID: {target_id}\n\n"
+
         f"الحالة: {status}\n\n"
 
-        f"المحاضرات المنجزة: "
+        f"📚 المحتوى المنجز: "
         f"{user['completed']}\n\n"
 
-        f"ساعات الدراسة: "
-        f"{round(user['minutes'] / 60, 1)}"
+        f"⏱ ساعات الدراسة: "
+        f"{round(user['minutes'] / 60, 1)}\n\n"
+
+        f"🔔 إشعارات Moodle: "
+
+        f"{'مفعلة' if user['notifications'] else 'متوقفة'}"
     )
 
-    await render(
-        context,
-        admin_id,
-        text,
-        admin_user_menu(
-            admin_id,
-            target_id
+    if block:
+
+        remaining = format_duration(
+            block["remaining_seconds"]
         )
-    )
-
-
-# ==========================================
-# BROADCAST COMPOSITION
-# ==========================================
-
-async def start_compose(
-    context,
-    admin_id,
-    scope,
-    selected=None
-):
-
-    require_admin(admin_id)
-
-    draft = new_draft(
-        scope,
-        selected
-    )
-
-    context.user_data["admin_draft"] = draft
-
-    if (
-        scope in ("one", "selected")
-        and not selected
-    ):
-
-        context.user_data[
-            "admin_step"
-        ] = "recipients"
-
-        await render(
-            context,
-            admin_id,
-            (
-                "🎯 تحديد المستلمين\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "أرسل Telegram ID للطالب.\n\n"
-
-                "لعدة طلاب، افصل الأرقام "
-                "بفاصلة أو مسافة.\n\n"
-
-                "يمكنك معرفة الأرقام من "
-                "قائمة إدارة المستخدمين."
-            ),
-            admin_back()
-        )
-
-        return
-
-    context.user_data[
-        "admin_step"
-    ] = "compose"
-
-    await render(
-        context,
-        admin_id,
-        (
-            "📢 إنشاء رسالة جديدة\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-
-            "أرسل الرسالة التي تريد نشرها.\n\n"
-
-            "يدعم:\n"
-            "📝 النصوص\n"
-            "🖼 الصور\n"
-            "🎥 الفيديوهات\n"
-            "📎 الملفات\n\n"
-
-            "لن يتم الإرسال قبل تأكيدك."
-        ),
-        admin_back()
-    )
-
-
-# ==========================================
-# MESSAGE PREVIEW
-# ==========================================
-
-async def preview_message(
-    context,
-    admin_id
-):
-
-    require_admin(admin_id)
-
-    draft = context.user_data.get(
-        "admin_draft"
-    )
-
-    if not draft or not draft.get("kind"):
-
-        await show_admin(
-            context,
-            admin_id
-        )
-
-        return
-
-    draft["recipients"] = (
-        await asyncio.to_thread(
-            get_recipients,
-            admin_id,
-            draft["scope"],
-            draft["selected"]
-        )
-    )
-
-    context.user_data[
-        "admin_step"
-    ] = "preview"
-
-    types = {
-        "text": "📝 نص",
-        "photo": "🖼 صورة",
-        "video": "🎥 فيديو",
-        "document": "📎 ملف"
-    }
-
-    scopes = {
-        "all": "جميع الطلاب المؤهلين",
-        "one": "طالب محدد",
-        "selected": "مجموعة مختارة"
-    }
-
-    count = len(
-        draft["recipients"]
-    )
-
-    preview = draft["text"][:1800]
-
-    if len(draft["text"]) > 1800:
-
-        preview += "\n... بقية النص"
-
-    text = (
-        "👁 معاينة الرسالة\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"النوع: {types[draft['kind']]}\n"
-
-        f"المستلمون: "
-        f"{scopes[draft['scope']]}\n"
-
-        f"العدد: {count}\n\n"
-
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"{preview or '(مرفق بدون نص)'}\n\n"
-
-        "━━━━━━━━━━━━━━━━━━"
-    )
-
-    if draft.get("button"):
 
         text += (
-            "\n\n🔗 الزر المرفق:\n"
-            f"{draft['button']['label']}\n"
-            f"{draft['button']['url'][:200]}"
+
+            "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+
+            f"⏳ الحظر المتبقي: {remaining}\n\n"
+
+            f"📋 السبب: "
+            f"{block.get('reason') or 'غير محدد'}"
         )
 
-    rows = []
+        if block.get("expires_at"):
 
-    if count:
+            expiry = block[
+                "expires_at"
+            ].astimezone(
+                Config.TIMEZONE
+            )
+
+            text += (
+
+                "\n\n📅 انتهاء الحظر:\n"
+
+                f"{expiry:%d/%m/%Y - %H:%M:%S}"
+            )
+
+    rows = [
+
+        [
+            B(
+                "📨 إرسال رسالة",
+                callback_data=(
+                    f"admin_msg_{target_id}"
+                )
+            )
+        ]
+    ]
+
+    if not is_admin(target_id):
+
+        if block:
+
+            rows.extend([
+
+                [
+                    B(
+                        "⏱ تعديل مدة الحظر",
+
+                        callback_data=(
+                            f"admin_block_{target_id}"
+                        )
+                    )
+                ],
+
+                [
+                    B(
+                        "🔓 فك الحظر",
+
+                        callback_data=(
+                            f"admin_unblock_{target_id}"
+                        )
+                    )
+                ]
+            ])
+
+        else:
+
+            rows.append([
+
+                B(
+                    "🚫 حظر المستخدم",
+
+                    callback_data=(
+                        f"admin_block_{target_id}"
+                    )
+                )
+            ])
 
         rows.append([
+
             B(
-                f"✅ تأكيد الإرسال ({count})",
+                "📋 سجل العقوبات",
+
                 callback_data=(
-                    f"admin_confirm_{draft['id']}"
+                    f"mod_history_{target_id}"
                 )
             )
         ])
 
-    else:
-
-        text += (
-            "\n\n⚠️ لا يوجد مستلمون مؤهلون."
-        )
-
     rows.extend([
+
         [
             B(
-                "🔗 إضافة أو تعديل زر",
-                callback_data="admin_add_button"
+                "🔄 تحديث معلومات المستخدم",
+
+                callback_data=(
+                    f"admin_info_{target_id}"
+                )
             )
         ],
+
         [
             B(
-                "✏️ تعديل الرسالة",
-                callback_data="admin_edit_message"
+                "↩ إدارة المستخدمين",
+                callback_data="admin_users"
             )
         ],
+
         [
             B(
-                "❌ إلغاء الإرسال",
-                callback_data="admin_cancel_send"
+                "🛡 لوحة التحكم",
+                callback_data="admin"
             )
         ]
     ])
@@ -1330,303 +1155,331 @@ async def preview_message(
 
 
 # ==========================================
-# SEND MESSAGE
+# STATISTICS SCREEN
 # ==========================================
 
-async def send_payload(
+async def show_statistics(
     context,
-    target_id,
-    draft
-):
-
-    keyboard = get_message_keyboard(
-        draft
-    )
-
-    kind = draft["kind"]
-
-    if kind == "text":
-
-        await context.bot.send_message(
-            chat_id=target_id,
-            text=draft["text"],
-            reply_markup=keyboard
-        )
-
-    elif kind == "photo":
-
-        await context.bot.send_photo(
-            chat_id=target_id,
-            photo=draft["file_id"],
-            caption=draft["text"],
-            reply_markup=keyboard
-        )
-
-    elif kind == "video":
-
-        await context.bot.send_video(
-            chat_id=target_id,
-            video=draft["file_id"],
-            caption=draft["text"],
-            reply_markup=keyboard
-        )
-
-    elif kind == "document":
-
-        await context.bot.send_document(
-            chat_id=target_id,
-            document=draft["file_id"],
-            caption=draft["text"],
-            reply_markup=keyboard
-        )
-
-    else:
-
-        raise ValueError(
-            "Invalid message type"
-        )
-
-
-# ==========================================
-# EXECUTE BROADCAST
-# ==========================================
-
-async def execute_broadcast(
-    context,
-    admin_id,
-    request_id
+    admin_id
 ):
 
     require_admin(admin_id)
 
-    draft = context.user_data.get(
-        "admin_draft"
+    stats = await asyncio.to_thread(
+
+        get_admin_stats,
+
+        admin_id
     )
 
-    if (
-        not draft
-        or draft["id"] != request_id
-        or context.user_data.get(
-            "admin_step"
-        ) != "preview"
-    ):
+    text = (
+        "📊 AZHAR ADMIN STATISTICS\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
 
-        return
+        f"👥 الطلاب: {stats['users']}\n\n"
 
-    if time.time() - draft["created_at"] > 1800:
+        f"🔔 مشتركو الإشعارات: "
+        f"{stats['subscribers']}\n\n"
 
-        context.user_data.pop(
-            "admin_draft",
-            None
-        )
+        f"🚫 الحظر النشط: "
+        f"{stats['blocked']}\n\n"
 
-        context.user_data.pop(
-            "admin_step",
-            None
-        )
+        f"🔕 أوقفوا الإعلانات: "
+        f"{stats['opted_out']}\n\n"
 
-        await render(
-            context,
-            admin_id,
-            "انتهت صلاحية المسودة.",
-            admin_back()
-        )
+        f"🧠 طلبات AI اليوم: "
+        f"{stats['ai_used']}/"
+        f"{stats['ai_limit']}\n\n"
 
-        return
+        f"📝 الاختبارات التدريبية: "
+        f"{stats['quizzes']}\n\n"
 
-    context.user_data[
-        "admin_step"
-    ] = "sending"
+        f"📢 حملات الإرسال: "
+        f"{stats['campaigns']}\n\n"
 
-    broadcast_id = (
-        await asyncio.to_thread(
-            create_broadcast,
-            admin_id,
-            draft
-        )
+        f"✅ رسائل مقبولة للإرسال: "
+        f"{stats['delivered']}\n\n"
+
+        f"⚠️ فشل أو تخطي أو غير مؤكد: "
+        f"{stats['failed']}"
     )
-
-    if not broadcast_id:
-        return
-
-    recipients = draft["recipients"]
-
-    total = len(recipients)
-
-    success = 0
-    failed = 0
-    status = "interrupted"
-
-    try:
-
-        await render(
-            context,
-            admin_id,
-            (
-                "📤 جاري الإرسال\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"عدد المستلمين: {total}\n\n"
-                "تم بدء عملية الإرسال."
-            )
-        )
-
-        for target_id in recipients:
-
-            require_admin(admin_id)
-
-            try:
-
-                allowed = (
-                    await asyncio.to_thread(
-                        recipient_allowed,
-                        admin_id,
-                        draft["scope"],
-                        target_id
-                    )
-                )
-
-                if not allowed:
-
-                    failed += 1
-
-                else:
-
-                    try:
-
-                        await send_payload(
-                            context,
-                            target_id,
-                            draft
-                        )
-
-                    except RetryAfter as error:
-
-                        delay = error.retry_after
-
-                        if hasattr(
-                            delay,
-                            "total_seconds"
-                        ):
-
-                            delay = (
-                                delay.total_seconds()
-                            )
-
-                        if float(delay) > 120:
-
-                            raise
-
-                        await asyncio.sleep(
-                            float(delay) + 1
-                        )
-
-                        await send_payload(
-                            context,
-                            target_id,
-                            draft
-                        )
-
-                    success += 1
-
-            except Forbidden:
-
-                failed += 1
-
-            except TelegramError:
-
-                failed += 1
-
-            await asyncio.to_thread(
-                update_broadcast,
-                admin_id,
-                broadcast_id,
-                success,
-                failed
-            )
-
-            processed = success + failed
-
-            if (
-                processed % 10 == 0
-                or processed == total
-            ):
-
-                try:
-
-                    await render(
-                        context,
-                        admin_id,
-                        (
-                            "📤 جاري الإرسال\n"
-                            "━━━━━━━━━━━━━━━━━━\n\n"
-
-                            f"التقدم: "
-                            f"{processed}/{total}\n\n"
-
-                            f"✅ نجح: {success}\n"
-
-                            f"❌ فشل: {failed}"
-                        )
-                    )
-
-                except TelegramError:
-
-                    pass
-
-            await asyncio.sleep(
-                SEND_DELAY
-            )
-
-        status = "completed"
-
-    finally:
-
-        try:
-
-            await asyncio.to_thread(
-                update_broadcast,
-                admin_id,
-                broadcast_id,
-                success,
-                failed,
-                status
-            )
-
-        finally:
-
-            context.user_data.pop(
-                "admin_draft",
-                None
-            )
-
-            context.user_data.pop(
-                "admin_step",
-                None
-            )
 
     await render(
         context,
         admin_id,
-        (
-            "📊 تقرير الإرسال\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
+        text,
 
-            f"الحملة: #{broadcast_id}\n\n"
+        K([
 
-            f"👥 المستلمون: {total}\n\n"
+            [
+                B(
+                    "🔄 تحديث الإحصائيات",
+                    callback_data="admin_stats"
+                )
+            ],
 
-            f"✅ تم قبول الإرسال: {success}\n\n"
+            [
+                B(
+                    "📊 نشاط المستخدمين",
+                    callback_data="admin_activity"
+                )
+            ],
 
-            f"❌ فشل أو تم التخطي: {failed}\n\n"
-
-            "انتهت عملية الإرسال."
-        ),
-        admin_back()
+            [
+                B(
+                    "↩ لوحة التحكم",
+                    callback_data="admin"
+                )
+            ]
+        ])
     )
 
 
 # ==========================================
-# ADMIN CALLBACK HANDLER
+# AI ADMIN SCREEN
+# ==========================================
+
+async def show_ai_settings(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    usage = await asyncio.to_thread(
+        global_usage
+    )
+
+    paused = await asyncio.to_thread(
+        ai_paused
+    )
+
+    configured = bool(
+
+        Config.AI_ENABLED
+
+        and Config.AI_API_KEY
+
+        and Config.AI_MODEL
+    )
+
+    text = (
+        "✨ AZHAR AI CONTROL\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الإعداد الأساسي: "
+        f"{'مفعل' if configured else 'متوقف'}\n\n"
+
+        f"الإيقاف الإداري: "
+        f"{'مفعل' if paused else 'غير مفعل'}\n\n"
+
+        f"📊 الاستخدام اليوم: "
+        f"{usage['used']}/{usage['limit']}\n\n"
+
+        f"⏳ المتبقي: "
+        f"{usage['remaining']}\n\n"
+
+        f"👤 حد الطالب اليومي: "
+        f"{Config.AI_DAILY_LIMIT} طلب"
+    )
+
+    if not configured:
+
+        text += (
+            "\n\n⚠️ الذكاء الاصطناعي "
+            "غير مفعّل من إعدادات التشغيل."
+        )
+
+    await render(
+        context,
+        admin_id,
+        text,
+
+        K([
+
+            [
+                B(
+
+                    "▶️ إلغاء الإيقاف الإداري"
+                    if paused else
+                    "⏸ إيقاف AI إدارياً",
+
+                    callback_data=(
+
+                        "admin_ai_resume"
+
+                        if paused else
+
+                        "admin_ai_pause"
+                    )
+                )
+            ],
+
+            [
+                B(
+                    "🔄 تحديث",
+                    callback_data="admin_ai"
+                )
+            ],
+
+            [
+                B(
+                    "↩ لوحة التحكم",
+                    callback_data="admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# MAINTENANCE SCREEN
+# ==========================================
+
+async def show_maintenance(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    enabled = await asyncio.to_thread(
+        maintenance_enabled
+    )
+
+    text = (
+        "🛠 AZHAR MAINTENANCE\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الحالة: "
+        f"{'مفعلة ✅' if enabled else 'متوقفة ❌'}\n\n"
+
+        "عند تفعيل وضع الصيانة، "
+        "يتم تقييد الوصول العادي للطلاب "
+        "مع استمرار وصول الإدارة.\n\n"
+
+        "يمكنك إلغاء وضع الصيانة "
+        "في أي وقت."
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+
+        K([
+
+            [
+                B(
+
+                    "▶️ إلغاء وضع الصيانة"
+
+                    if enabled else
+
+                    "🛠 تفعيل وضع الصيانة",
+
+                    callback_data=(
+
+                        "admin_maintenance_off"
+
+                        if enabled else
+
+                        "admin_maintenance_ask"
+                    )
+                )
+            ],
+
+            [
+                B(
+                    "↩ لوحة التحكم",
+                    callback_data="admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# SYSTEM STATUS
+# ==========================================
+
+async def show_system_status(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    maintenance = await asyncio.to_thread(
+        maintenance_enabled
+    )
+
+    radar = await asyncio.to_thread(
+        radar_enabled
+    )
+
+    paused = await asyncio.to_thread(
+        ai_paused
+    )
+
+    ai_configured = bool(
+
+        Config.AI_ENABLED
+
+        and Config.AI_API_KEY
+
+        and Config.AI_MODEL
+    )
+
+    text = (
+        "⚡ AZHAR SYSTEM STATUS\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "🤖 البوت: يستجيب ✅\n\n"
+
+        "🗄 قاعدة البيانات: تستجيب ✅\n\n"
+
+        f"🔔 RADAR: "
+        f"{'مفعّل' if radar and not maintenance else 'متوقف'}\n\n"
+
+        f"🛠 الصيانة: "
+        f"{'مفعلة' if maintenance else 'متوقفة'}\n\n"
+
+        f"✨ إعداد AI: "
+        f"{'مفعل' if ai_configured and not paused else 'متوقف'}\n\n"
+
+        f"📱 الإصدار: {Config.APP_VERSION}\n\n"
+
+        "لا يتضمن هذا الفحص اختباراً "
+        "مباشراً لاتصال Moodle أو مزود AI."
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+
+        K([
+
+            [
+                B(
+                    "🔄 تحديث الحالة",
+                    callback_data="admin_status"
+                )
+            ],
+
+            [
+                B(
+                    "↩ لوحة التحكم",
+                    callback_data="admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# ADMIN CALLBACK ROUTER
 # ==========================================
 
 async def handle_admin_callback(
@@ -1636,87 +1489,34 @@ async def handle_admin_callback(
 
     query = update.callback_query
 
+    if not query:
+        return False
+
     if not authorized(update):
 
-        if query:
+        await query.answer(
+            "غير مصرح لك.",
+            show_alert=True
+        )
 
-            await query.answer(
-                "غير مصرح لك.",
-                show_alert=True
-            )
-
-        return
+        return False
 
     admin_id = update.effective_user.id
 
-    data = query.data
+    data = query.data or ""
+
+    context.user_data.pop(
+        "admin_step",
+        None
+    )
 
     await query.answer()
 
-    if context.user_data.get(
-        "admin_step"
-    ) == "sending":
-
-        return
-
     if data == "admin":
-
-        context.user_data.pop(
-            "admin_draft",
-            None
-        )
 
         await show_admin(
             context,
             admin_id
-        )
-
-    elif data in (
-        "admin_broadcast",
-        "admin_send_all"
-    ):
-
-        await start_compose(
-            context,
-            admin_id,
-            "all"
-        )
-
-    elif data in (
-        "admin_message",
-        "admin_send_one"
-    ):
-
-        await start_compose(
-            context,
-            admin_id,
-            "one"
-        )
-
-    elif data in (
-        "admin_group",
-        "admin_send_selected"
-    ):
-
-        await start_compose(
-            context,
-            admin_id,
-            "selected"
-        )
-
-    elif data.startswith("admin_msg_"):
-
-        target = int(
-            data.removeprefix(
-                "admin_msg_"
-            )
-        )
-
-        await start_compose(
-            context,
-            admin_id,
-            "one",
-            [target]
         )
 
     elif data == "admin_users":
@@ -1733,6 +1533,7 @@ async def handle_admin_callback(
     elif data.startswith("admin_page_"):
 
         page = int(
+
             data.removeprefix(
                 "admin_page_"
             )
@@ -1760,12 +1561,29 @@ async def handle_admin_callback(
                 "أرسل اسم الطالب "
                 "أو Telegram ID."
             ),
-            admin_back()
+
+            K([
+
+                [
+                    B(
+                        "↩ إدارة المستخدمين",
+                        callback_data="admin_users"
+                    )
+                ],
+
+                [
+                    B(
+                        "🛡 لوحة التحكم",
+                        callback_data="admin"
+                    )
+                ]
+            ])
         )
 
     elif data.startswith("admin_info_"):
 
-        target = int(
+        target_id = int(
+
             data.removeprefix(
                 "admin_info_"
             )
@@ -1774,428 +1592,118 @@ async def handle_admin_callback(
         await show_user_details(
             context,
             admin_id,
-            target
-        )
-
-    elif data.startswith("admin_block_"):
-
-        target = int(
-            data.removeprefix(
-                "admin_block_"
-            )
-        )
-
-        await render(
-            context,
-            admin_id,
-            (
-                "⚠️ تأكيد حظر المستخدم\n\n"
-
-                f"Telegram ID: {target}\n\n"
-
-                "هل تريد حظر هذا المستخدم؟"
-            ),
-            K([
-                [
-                    B(
-                        "🚫 تأكيد الحظر",
-                        callback_data=(
-                            f"admin_doblock_{target}"
-                        )
-                    )
-                ],
-                [
-                    B(
-                        "❌ إلغاء",
-                        callback_data=(
-                            f"admin_info_{target}"
-                        )
-                    )
-                ]
-            ])
-        )
-
-    elif data.startswith("admin_doblock_"):
-
-        target = int(
-            data.removeprefix(
-                "admin_doblock_"
-            )
-        )
-
-        try:
-
-            await asyncio.to_thread(
-                block_user,
-                admin_id,
-                target
-            )
-
-        except ValueError as error:
-
-            await render(
-                context,
-                admin_id,
-                str(error),
-                admin_back()
-            )
-
-            return
-
-        await show_user_details(
-            context,
-            admin_id,
-            target
-        )
-
-    elif data.startswith("admin_unblock_"):
-
-        target = int(
-            data.removeprefix(
-                "admin_unblock_"
-            )
-        )
-
-        await asyncio.to_thread(
-            unblock_user,
-            admin_id,
-            target
-        )
-
-        await show_user_details(
-            context,
-            admin_id,
-            target
+            target_id
         )
 
     elif data == "admin_stats":
 
-        stats = await asyncio.to_thread(
-            get_admin_stats,
-            admin_id
-        )
-
-        await render(
+        await show_statistics(
             context,
-            admin_id,
-            (
-                "📊 إحصائيات AZHAR PLUS\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                f"👥 الطلاب: {stats['users']}\n\n"
-
-                f"🔔 الإشعارات مفعلة: "
-                f"{stats['subscribers']}\n\n"
-
-                f"🚫 المحظورون: "
-                f"{stats['blocked']}\n\n"
-
-                f"🧠 طلبات AI اليوم: "
-                f"{stats['ai_used']}/"
-                f"{stats['ai_limit']}\n\n"
-
-                f"📝 الاختبارات التدريبية: "
-                f"{stats['quizzes']}\n\n"
-
-                f"📢 حملات الإرسال: "
-                f"{stats['campaigns']}\n\n"
-
-                f"✅ رسائل ناجحة: "
-                f"{stats['delivered']}\n\n"
-
-                f"❌ فشل أو تخطي: "
-                f"{stats['failed']}"
-            ),
-            admin_back()
+            admin_id
         )
 
     elif data == "admin_ai":
 
-        usage = await asyncio.to_thread(
-            global_usage
-        )
-
-        paused = await asyncio.to_thread(
-            ai_paused
-        )
-
-        await render(
-            context,
-            admin_id,
-            (
-                "✨ إدارة AZHAR AI\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                f"الإعداد الأساسي: "
-                f"{'مفعل' if Config.AI_ENABLED else 'متوقف'}\n\n"
-
-                f"الإيقاف الإداري: "
-                f"{'مفعل' if paused else 'غير مفعل'}\n\n"
-
-                f"الاستخدام اليوم: "
-                f"{usage['used']}/"
-                f"{usage['limit']}\n\n"
-
-                f"المتبقي: {usage['remaining']}\n\n"
-
-                f"حد الطالب: "
-                f"{Config.AI_DAILY_LIMIT} طلب"
-            ),
-            K([
-                [
-                    B(
-                        "▶️ إلغاء الإيقاف الإداري"
-                        if paused else
-                        "⏸ إيقاف AI إدارياً",
-
-                        callback_data=(
-                            "admin_ai_resume"
-                            if paused else
-                            "admin_ai_pause"
-                        )
-                    )
-                ],
-                [
-                    B(
-                        "↩ لوحة التحكم",
-                        callback_data="admin"
-                    )
-                ]
-            ])
-        )
-
-    elif data in (
-        "admin_ai_pause",
-        "admin_ai_resume"
-    ):
-
-        await asyncio.to_thread(
-            set_setting,
-            admin_id,
-            "ai_paused",
-            "1" if data.endswith("pause") else "0"
-        )
-
-        await show_admin(
+        await show_ai_settings(
             context,
             admin_id
         )
 
     elif data in (
-        "admin_maintenance",
-        "admin_features"
+
+        "admin_ai_pause",
+
+        "admin_ai_resume"
     ):
 
-        enabled = await asyncio.to_thread(
-            maintenance_enabled
+        await asyncio.to_thread(
+
+            set_setting,
+
+            admin_id,
+
+            "ai_paused",
+
+            "1" if data.endswith("pause")
+            else "0"
         )
+
+        await show_ai_settings(
+            context,
+            admin_id
+        )
+
+    elif data == "admin_maintenance":
+
+        await show_maintenance(
+            context,
+            admin_id
+        )
+
+    elif data == "admin_maintenance_ask":
 
         await render(
             context,
             admin_id,
             (
-                "🛠 إدارة وضع الصيانة\n"
+                "⚠️ تأكيد وضع الصيانة\n"
                 "━━━━━━━━━━━━━━━━━━\n\n"
 
-                f"الحالة: "
-                f"{'مفعلة' if enabled else 'متوقفة'}\n\n"
+                "سيتم تقييد الوصول العادي "
+                "لجميع الطلاب.\n\n"
 
-                "عند تفعيل الصيانة، "
-                "سيتم منع الوصول العادي "
-                "بعد دمج الحماية بملف التشغيل."
+                "هل تريد المتابعة؟"
             ),
+
             K([
+
                 [
                     B(
-                        "إلغاء وضع الصيانة"
-                        if enabled else
-                        "تفعيل وضع الصيانة",
-
+                        "✅ تأكيد التفعيل",
                         callback_data=(
-                            "admin_maintenance_off"
-                            if enabled else
                             "admin_maintenance_on"
                         )
                     )
                 ],
+
                 [
                     B(
-                        "↩ لوحة التحكم",
-                        callback_data="admin"
+                        "❌ إلغاء",
+                        callback_data=(
+                            "admin_maintenance"
+                        )
                     )
                 ]
             ])
         )
 
     elif data in (
+
         "admin_maintenance_on",
+
         "admin_maintenance_off"
     ):
 
         await asyncio.to_thread(
+
             set_setting,
+
             admin_id,
+
             "maintenance",
-            "1" if data.endswith("_on") else "0"
+
+            "1" if data.endswith("_on")
+            else "0"
         )
 
-        await show_admin(
+        await show_maintenance(
             context,
             admin_id
         )
 
     elif data == "admin_status":
 
-        maintenance = (
-            await asyncio.to_thread(
-                maintenance_enabled
-            )
-        )
-
-        await render(
-            context,
-            admin_id,
-            (
-                "⚡ حالة النظام\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "🤖 البوت: يستجيب ✅\n\n"
-                "🗄 قاعدة البيانات: تستجيب ✅\n\n"
-
-                f"🛠 الصيانة: "
-                f"{'مفعلة' if maintenance else 'متوقفة'}\n\n"
-
-                f"📱 الإصدار: {Config.APP_VERSION}\n\n"
-
-                "لا يتضمن هذا الفحص اتصال "
-                "Moodle أو مزود AI."
-            ),
-            admin_back()
-        )
-
-    elif data == "admin_history":
-
-        records = await asyncio.to_thread(
-            get_broadcast_history,
-            admin_id
-        )
-
-        text = (
-            "📋 سجل الإرسال\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-        )
-
-        if not records:
-
-            text += (
-                "لا توجد حملات إرسال بعد."
-            )
-
-        statuses = {
-            "running": "جاري الإرسال",
-            "completed": "مكتملة",
-            "interrupted": "متوقفة"
-        }
-
-        for record in records:
-
-            state = statuses.get(
-                record["status"],
-                record["status"]
-            )
-
-            text += (
-                f"📢 الحملة #{record['id']}\n"
-
-                f"المستلمون: "
-                f"{record['recipients']}\n"
-
-                f"✅ {record['success_count']} | "
-
-                f"❌ {record['failed_count']}\n"
-
-                f"الحالة: {state}\n\n"
-            )
-
-        await render(
-            context,
-            admin_id,
-            text,
-            admin_back()
-        )
-
-    elif data == "admin_add_button":
-
-        draft = context.user_data.get(
-            "admin_draft"
-        )
-
-        if not draft:
-
-            await show_admin(
-                context,
-                admin_id
-            )
-
-            return
-
-        context.user_data[
-            "admin_step"
-        ] = "button"
-
-        await render(
-            context,
-            admin_id,
-            (
-                "🔗 إضافة زر للرسالة\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "أرسل اسم الزر والرابط "
-                "بهذا الشكل:\n\n"
-
-                "فتح المودل | "
-                "https://moodle.alazhar.edu.ps"
-            ),
-            admin_back()
-        )
-
-    elif data == "admin_edit_message":
-
-        if context.user_data.get(
-            "admin_draft"
-        ):
-
-            context.user_data[
-                "admin_step"
-            ] = "compose"
-
-            await render(
-                context,
-                admin_id,
-                "✏️ أرسل الرسالة الجديدة.",
-                admin_back()
-            )
-
-    elif data.startswith("admin_confirm_"):
-
-        request_id = data.removeprefix(
-            "admin_confirm_"
-        )
-
-        await execute_broadcast(
-            context,
-            admin_id,
-            request_id
-        )
-
-    elif data == "admin_cancel_send":
-
-        context.user_data.pop(
-            "admin_draft",
-            None
-        )
-
-        await show_admin(
+        await show_system_status(
             context,
             admin_id
         )
@@ -2205,13 +1713,15 @@ async def handle_admin_callback(
         await render(
             context,
             admin_id,
-            "هذه الخاصية لم تُفعّل بعد.",
+            "هذه العملية غير متاحة.",
             admin_back()
         )
 
+    return True
+
 
 # ==========================================
-# ADMIN INPUT HANDLER
+# ADMIN TEXT INPUT
 # ==========================================
 
 async def handle_admin_message(
@@ -2220,7 +1730,9 @@ async def handle_admin_message(
 ):
 
     if not authorized(update):
+        return False
 
+    if not update.message:
         return False
 
     admin_id = update.effective_user.id
@@ -2229,180 +1741,50 @@ async def handle_admin_message(
         "admin_step"
     )
 
-    if not step:
-
+    if step != "search":
         return False
 
-    if step in (
-        "sending",
-        "preview"
-    ):
-
-        return True
-
-    message = update.message
-
-    if not message:
-
-        return False
-
-    try:
-
-        if step == "search":
-
-            context.user_data[
-                "admin_search"
-            ] = (message.text or "").strip()[:100]
-
-            context.user_data.pop(
-                "admin_step",
-                None
-            )
-
-            await delete_input(
-                update,
-                context
-            )
-
-            await show_users(
-                context,
-                admin_id
-            )
-
-        elif step == "recipients":
-
-            raw = message.text or ""
-
-            ids = [
-                item
-                for item in re.split(
-                    r"[\s,،]+",
-                    raw.strip()
-                )
-                if item
-            ]
-
-            if (
-                not ids
-                or len(ids) > 500
-                or any(
-                    not item.isascii()
-                    or not item.isdigit()
-                    or len(item) > 16
-                    or int(item) <= 0
-                    for item in ids
-                )
-            ):
-
-                raise ValueError(
-                    "أرسل أرقام Telegram ID صالحة."
-                )
-
-            targets = list(
-                set(map(int, ids))
-            )
-
-            draft = context.user_data[
-                "admin_draft"
-            ]
-
-            if (
-                draft["scope"] == "one"
-                and len(targets) != 1
-            ):
-
-                raise ValueError(
-                    "اختر طالباً واحداً فقط."
-                )
-
-            draft["selected"] = targets
-
-            context.user_data[
-                "admin_step"
-            ] = "compose"
-
-            await delete_input(
-                update,
-                context
-            )
-
-            await render(
-                context,
-                admin_id,
-                (
-                    "📢 أرسل الرسالة الآن.\n\n"
-
-                    f"عدد الأرقام المختارة: "
-                    f"{len(targets)}"
-                ),
-                admin_back()
-            )
-
-        elif step == "compose":
-
-            payload = extract_message(
-                message
-            )
-
-            draft = context.user_data[
-                "admin_draft"
-            ]
-
-            draft.update(payload)
-
-            draft["id"] = (
-                uuid.uuid4().hex[:16]
-            )
-
-            await delete_input(
-                update,
-                context
-            )
-
-            await preview_message(
-                context,
-                admin_id
-            )
-
-        elif step == "button":
-
-            button = parse_button(
-                message.text or ""
-            )
-
-            draft = context.user_data[
-                "admin_draft"
-            ]
-
-            draft["button"] = button
-
-            draft["id"] = (
-                uuid.uuid4().hex[:16]
-            )
-
-            await delete_input(
-                update,
-                context
-            )
-
-            await preview_message(
-                context,
-                admin_id
-            )
-
-        else:
-
-            return False
-
-        return True
-
-    except ValueError as error:
+    if not update.message.text:
 
         await render(
             context,
             admin_id,
-            f"⚠️ {error}\n\nحاول مرة أخرى.",
+            "⚠️ أرسل اسم الطالب أو رقمه كنص.",
             admin_back()
         )
 
         return True
+
+    search = (
+
+        update.message.text.strip()[:100]
+    )
+
+    context.user_data[
+        "admin_search"
+    ] = search
+
+    context.user_data.pop(
+        "admin_step",
+        None
+    )
+
+    try:
+
+        await delete_input(
+            update,
+            context
+        )
+
+    except Exception:
+
+        logger.warning(
+            "Unable to delete admin input"
+        )
+
+    await show_users(
+        context,
+        admin_id
+    )
+
+    return True
