@@ -1401,3 +1401,1527 @@ async def handle_moderation_message(
     )
 
     return True
+    # ==========================================
+# AZHAR ADVANCED MODERATION
+# ==========================================
+
+import re as _ac_re
+import secrets as _ac_secrets
+import asyncio as _ac_asyncio
+import account_control as ac
+
+from database import database as ac_database
+from keyboards import is_admin as ac_is_admin
+from interface import render as ac_render
+from interface import delete_input as ac_delete_input
+from telegram import InlineKeyboardButton as AB
+from telegram import InlineKeyboardMarkup as AK
+from telegram.error import TelegramError as ACError
+
+
+_old_mod_callback = handle_moderation_callback
+_old_mod_message = handle_moderation_message
+
+
+AC_DURATIONS = {
+    "60": "دقيقة",
+    "300": "5 دقائق",
+    "3600": "ساعة",
+    "86400": "يوم",
+    "604800": "أسبوع",
+    "2592000": "30 يوم",
+    "permanent": "دائم"
+}
+
+AC_SCOPES = {
+    "moodle": "حظر الحساب الجامعي",
+    "pair": "حظر الربط بين الحسابين"
+}
+
+
+async def ac_bg(function, *args):
+
+    return await _ac_asyncio.to_thread(
+        function, *args
+    )
+
+
+def ac_authorized(update):
+
+    return bool(
+        update.effective_user
+        and update.effective_chat
+        and update.effective_chat.type == "private"
+        and ac_is_admin(update.effective_user.id)
+    )
+
+
+def ac_clear(context):
+
+    step = context.user_data.get(
+        "mod_step", ""
+    )
+
+    if step.startswith("ac_"):
+
+        context.user_data.pop(
+            "mod_step", None
+        )
+
+        context.user_data.pop(
+            "mod_draft", None
+        )
+
+
+def ac_back():
+
+    return [
+        [
+            AB(
+                "↩ الحسابات المحظورة",
+                callback_data="mod_ac_list_0"
+            )
+        ],
+        [
+            AB(
+                "🛡 لوحة الإدارة",
+                callback_data="admin"
+            )
+        ]
+    ]
+
+
+def ac_draft(context):
+
+    return context.user_data.get(
+        "mod_draft"
+    )
+
+
+# ==========================================
+# MODERATION OPTIONS
+# ==========================================
+
+async def ac_show_options(
+    context,
+    admin_id,
+    target_id
+):
+
+    ac.require_admin(admin_id)
+
+    ac_clear(context)
+
+    student = await ac_bg(
+        ac.get_student,
+        admin_id,
+        target_id
+    )
+
+    if not student:
+
+        await ac_render(
+            context,
+            admin_id,
+            "الحساب غير موجود.",
+            AK(ac_back())
+        )
+
+        return
+
+    text = (
+        "🚫 إدارة الحظر\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الطالب: {student['fullname']}\n\n"
+
+        f"الرقم الجامعي: "
+        f"{student.get('university_number') or 'غير متوفر'}\n\n"
+
+        "اختر نوع الحظر المطلوب."
+    )
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK([
+            [
+                AB(
+                    "🚫 حظر حساب تيليجرام",
+                    callback_data=(
+                        f"admin_block_{target_id}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "🎓 حظر الحساب الجامعي",
+                    callback_data=(
+                        f"mod_ac_begin_moodle_{target_id}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "🔗 حظر الربط بين الحسابين",
+                    callback_data=(
+                        f"mod_ac_begin_pair_{target_id}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "🔓 فك حظر تيليجرام",
+                    callback_data=(
+                        f"admin_unblock_{target_id}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "📋 حظر الحسابات والربط",
+                    callback_data="mod_ac_list_0"
+                )
+            ],
+            [
+                AB(
+                    "📂 سجل الحظر الجامعي",
+                    callback_data=(
+                        f"mod_ac_history_{student['moodle_id']}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "↩ حساب الطالب",
+                    callback_data=(
+                        f"admin_info_{target_id}"
+                    )
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# START ACCOUNT RESTRICTION
+# ==========================================
+
+async def ac_start(
+    context,
+    admin_id,
+    scope,
+    target_id
+):
+
+    ac.require_admin(admin_id)
+
+    if scope not in AC_SCOPES:
+        return
+
+    student = await ac_bg(
+        ac.get_student,
+        admin_id,
+        target_id
+    )
+
+    if not student:
+
+        await ac_render(
+            context,
+            admin_id,
+            "الحساب غير موجود.",
+            AK(ac_back())
+        )
+
+        return
+
+    if ac_is_admin(target_id):
+
+        await ac_render(
+            context,
+            admin_id,
+            "لا يمكن حظر حساب الإدارة.",
+            AK(ac_back())
+        )
+
+        return
+
+    context.user_data["mod_draft"] = {
+        "scope": scope,
+        "target_id": target_id,
+        "telegram_id": (
+            target_id if scope == "pair" else 0
+        ),
+        "moodle_id": student["moodle_id"],
+        "fullname": student["fullname"],
+        "university_number": (
+            student.get("university_number")
+        ),
+        "duration": None,
+        "reason": "",
+        "notify": True
+    }
+
+    await ac_show_duration(
+        context,
+        admin_id
+    )
+
+
+# ==========================================
+# BAN DURATION
+# ==========================================
+
+async def ac_show_duration(
+    context,
+    admin_id
+):
+
+    draft = ac_draft(context)
+
+    if not draft:
+        return
+
+    context.user_data["mod_step"] = (
+        "ac_duration"
+    )
+
+    text = (
+        f"🚫 {AC_SCOPES[draft['scope']]}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الطالب: {draft['fullname']}\n\n"
+
+        "حدد مدة الحظر."
+    )
+
+    rows = []
+
+    for value, label in AC_DURATIONS.items():
+
+        rows.append([
+            AB(
+                label,
+                callback_data=(
+                    f"mod_ac_duration_{value}"
+                )
+            )
+        ])
+
+    rows.extend([
+        [
+            AB(
+                "⏱ مدة مخصصة",
+                callback_data="mod_ac_custom"
+            )
+        ],
+        [
+            AB(
+                "❌ إلغاء",
+                callback_data=(
+                    f"mod_ac_pick_{draft['target_id']}"
+                )
+            )
+        ]
+    ])
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK(rows)
+    )
+
+
+async def ac_custom_duration(
+    context,
+    admin_id
+):
+
+    context.user_data["mod_step"] = (
+        "ac_custom"
+    )
+
+    await ac_render(
+        context,
+        admin_id,
+        (
+            "⏱ مدة الحظر المخصصة\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            "أرسل المدة والوحدة.\n\n"
+
+            "أمثلة:\n"
+
+            "30 ثانية\n"
+            "15 دقيقة\n"
+            "12 ساعة\n"
+            "7 أيام"
+        ),
+        AK([
+            [
+                AB(
+                    "↩ العودة",
+                    callback_data="mod_ac_durations"
+                )
+            ]
+        ])
+    )
+
+
+def ac_parse_duration(text):
+
+    match = _ac_re.fullmatch(
+        r"(\d{1,9})\s*(.+)",
+        text.strip()
+    )
+
+    if not match:
+
+        raise ValueError(
+            "أدخل مدة صحيحة، مثل 15 دقيقة."
+        )
+
+    amount = int(match.group(1))
+
+    unit = match.group(2).strip()
+
+    units = {
+        "ثانية": 1,
+        "ثواني": 1,
+        "ثوان": 1,
+        "دقيقة": 60,
+        "دقائق": 60,
+        "ساعة": 3600,
+        "ساعات": 3600,
+        "يوم": 86400,
+        "أيام": 86400,
+        "ايام": 86400,
+        "أسبوع": 604800,
+        "اسبوع": 604800,
+        "أسابيع": 604800
+    }
+
+    if unit not in units:
+
+        raise ValueError(
+            "وحدة المدة غير صحيحة."
+        )
+
+    duration = amount * units[unit]
+
+    if not 1 <= duration <= ac.MAX_DURATION:
+
+        raise ValueError(
+            "مدة الحظر خارج الحد المسموح."
+        )
+
+    return duration
+
+
+def ac_duration_label(duration):
+
+    if duration is None:
+        return "دائم"
+
+    parts = []
+
+    for seconds, label in (
+        (86400, "يوم"),
+        (3600, "ساعة"),
+        (60, "دقيقة"),
+        (1, "ثانية")
+    ):
+
+        count, duration = divmod(
+            duration, seconds
+        )
+
+        if count:
+
+            parts.append(
+                f"{count} {label}"
+            )
+
+    return " و".join(parts)
+
+
+# ==========================================
+# BAN REASON
+# ==========================================
+
+async def ac_ask_reason(
+    context,
+    admin_id
+):
+
+    context.user_data["mod_step"] = (
+        "ac_reason"
+    )
+
+    await ac_render(
+        context,
+        admin_id,
+        (
+            "📝 سبب الحظر\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            "اكتب سبب الحظر أو اضغط تخطي."
+        ),
+        AK([
+            [
+                AB(
+                    "تخطي",
+                    callback_data="mod_ac_skip"
+                )
+            ],
+            [
+                AB(
+                    "↩ تعديل المدة",
+                    callback_data="mod_ac_durations"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# CONFIRMATION SCREEN
+# ==========================================
+
+async def ac_show_confirm(
+    context,
+    admin_id
+):
+
+    draft = ac_draft(context)
+
+    if not draft:
+        return
+
+    context.user_data["mod_step"] = (
+        "ac_confirm"
+    )
+
+    draft["nonce"] = (
+        _ac_secrets.token_hex(5)
+    )
+
+    if draft["scope"] == "pair":
+
+        effect = (
+            "لن يستطيع حساب تيليجرام الحالي "
+            "استخدام هذا الحساب الجامعي فقط.\n\n"
+
+            "يمكنه ربط حساب جامعي آخر."
+        )
+
+    else:
+
+        effect = (
+            "لن يمكن استخدام هذا الحساب الجامعي "
+            "من أي حساب تيليجرام."
+        )
+
+    text = (
+        "⚠️ تأكيد الحظر\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"النوع: {AC_SCOPES[draft['scope']]}\n\n"
+
+        f"الطالب: {draft['fullname']}\n\n"
+
+        f"الرقم الجامعي: "
+        f"{draft['university_number'] or 'غير متوفر'}\n\n"
+
+        f"المدة: "
+        f"{ac_duration_label(draft['duration'])}\n\n"
+
+        f"السبب: "
+        f"{draft['reason'] or 'غير محدد'}\n\n"
+
+        f"إرسال إشعار: "
+        f"{'نعم ✅' if draft['notify'] else 'لا'}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{effect}"
+    )
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK([
+            [
+                AB(
+                    "✅ تأكيد الحظر",
+                    callback_data=(
+                        f"mod_ac_confirm_{draft['nonce']}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "🔔 تغيير خيار الإشعار",
+                    callback_data="mod_ac_notify"
+                )
+            ],
+            [
+                AB(
+                    "✏️ تعديل السبب",
+                    callback_data="mod_ac_reason"
+                ),
+                AB(
+                    "⏱ تعديل المدة",
+                    callback_data="mod_ac_durations"
+                )
+            ],
+            [
+                AB(
+                    "❌ إلغاء",
+                    callback_data=(
+                        f"mod_ac_pick_{draft['target_id']}"
+                    )
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# FIND LINKED RECIPIENT
+# ==========================================
+
+def ac_get_linked_recipient(
+    scope,
+    moodle_id,
+    telegram_id
+):
+
+    with ac_database() as cur:
+
+        cur.execute("""
+            SELECT telegram_id
+
+            FROM users
+
+            WHERE moodle_id = %s
+
+            AND (
+                %s = 'moodle'
+                OR telegram_id = %s
+            )
+        """, (
+            moodle_id,
+            scope,
+            telegram_id
+        ))
+
+        return [
+            row["telegram_id"]
+            for row in cur.fetchall()
+        ]
+
+
+# ==========================================
+# APPLY RESTRICTION
+# ==========================================
+
+async def ac_confirm_block(
+    context,
+    admin_id,
+    nonce
+):
+
+    ac.require_admin(admin_id)
+
+    draft = ac_draft(context)
+
+    if not draft:
+        return
+
+    if context.user_data.get(
+        "mod_step"
+    ) != "ac_confirm":
+        return
+
+    if draft.get("nonce") != nonce:
+        return
+
+    context.user_data["mod_step"] = (
+        "ac_saving"
+    )
+
+    try:
+
+        restriction = await ac_bg(
+            ac.apply_restriction,
+            admin_id,
+            draft["scope"],
+            draft["moodle_id"],
+            draft["telegram_id"],
+            draft["university_number"],
+            draft["duration"],
+            draft["reason"],
+            draft["notify"]
+        )
+
+    except ValueError as error:
+
+        await ac_render(
+            context,
+            admin_id,
+            f"⚠️ {error}",
+            AK(ac_back())
+        )
+
+        ac_clear(context)
+
+        return
+
+    except Exception:
+
+        ac_clear(context)
+        raise
+
+    ac_clear(context)
+
+    sent = 0
+    failed = 0
+
+    if restriction["notify_user"]:
+
+        recipients = await ac_bg(
+            ac_get_linked_recipient,
+            restriction["scope"],
+            restriction["moodle_id"],
+            restriction["telegram_id"]
+        )
+
+        for recipient in recipients:
+
+            if ac_is_admin(recipient):
+                continue
+
+            try:
+
+                await context.bot.send_message(
+                    chat_id=recipient,
+
+                    text=ac.restriction_text(
+                        restriction
+                    ),
+
+                    reply_markup=AK([
+                        [
+                            AB(
+                                "🎧 الدعم والمساعدة",
+                                callback_data="sup_menu"
+                            )
+                        ]
+                    ])
+                )
+
+                sent += 1
+
+            except ACError:
+
+                failed += 1
+
+    text = (
+        "✅ تم تطبيق الحظر\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"النوع: "
+        f"{AC_SCOPES[restriction['scope']]}\n\n"
+
+        f"المدة: "
+        f"{ac.format_remaining(restriction['expires_at'])}"
+    )
+
+    if restriction["notify_user"]:
+
+        text += (
+            f"\n\nالإشعارات المرسلة: {sent}"
+            f"\nالإشعارات المتعذرة: {failed}"
+        )
+
+    else:
+
+        text += "\n\nلم يُرسل إشعار."
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK(ac_back())
+    )
+
+
+# ==========================================
+# LIST ACTIVE RESTRICTIONS
+# ==========================================
+
+def ac_list_restrictions(
+    admin_id,
+    page=0
+):
+
+    ac.require_admin(admin_id)
+
+    size = 8
+
+    page = max(0, int(page))
+
+    with ac_database() as cur:
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM active_account_restrictions
+        """)
+
+        total = cur.fetchone()["total"]
+
+        maximum = max(
+            0,
+            (total - 1) // size
+        )
+
+        page = min(page, maximum)
+
+        cur.execute("""
+            SELECT *
+
+            FROM active_account_restrictions
+
+            ORDER BY
+                created_at DESC,
+                scope,
+                moodle_id,
+                telegram_id
+
+            LIMIT %s
+
+            OFFSET %s
+        """, (
+            size,
+            page * size
+        ))
+
+        records = [
+            dict(row)
+            for row in cur.fetchall()
+        ]
+
+    return records, total, page, maximum
+
+
+async def ac_show_list(
+    context,
+    admin_id,
+    page=0
+):
+
+    ac_clear(context)
+
+    records, total, page, maximum = (
+        await ac_bg(
+            ac_list_restrictions,
+            admin_id,
+            page
+        )
+    )
+
+    text = (
+        "🚫 الحسابات الجامعية والربط\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الحظر النشط: {total}\n"
+
+        f"الصفحة: {page + 1}/{maximum + 1}\n\n"
+    )
+
+    rows = []
+
+    for item in records:
+
+        number = (
+            item["university_number"]
+            or f"ID {item['moodle_id']}"
+        )
+
+        text += (
+            f"🎓 {number}\n"
+
+            f"{AC_SCOPES[item['scope']]}\n"
+
+            f"⏳ {ac.format_remaining(item['expires_at'])}\n\n"
+        )
+
+        rows.append([
+            AB(
+                f"🚫 {number}",
+                callback_data=(
+                    f"mod_ac_view_"
+                    f"{item['scope']}_"
+                    f"{item['moodle_id']}_"
+                    f"{item['telegram_id']}"
+                )
+            )
+        ])
+
+    if not records:
+
+        text += "لا يوجد حظر نشط."
+
+    nav = []
+
+    if page > 0:
+
+        nav.append(
+            AB(
+                "◀ السابق",
+                callback_data=(
+                    f"mod_ac_list_{page - 1}"
+                )
+            )
+        )
+
+    if page < maximum:
+
+        nav.append(
+            AB(
+                "التالي ▶",
+                callback_data=(
+                    f"mod_ac_list_{page + 1}"
+                )
+            )
+        )
+
+    if nav:
+        rows.append(nav)
+
+    rows.extend([
+        [
+            AB(
+                "🔄 تحديث",
+                callback_data="mod_ac_list_0"
+            )
+        ],
+        [
+            AB(
+                "↩ لوحة الإدارة",
+                callback_data="admin"
+            )
+        ]
+    ])
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK(rows)
+    )
+
+
+# ==========================================
+# RESTRICTION DETAILS
+# ==========================================
+
+def ac_get_record(
+    admin_id,
+    scope,
+    moodle_id,
+    telegram_id
+):
+
+    ac.require_admin(admin_id)
+
+    with ac_database() as cur:
+
+        cur.execute("""
+            SELECT *
+
+            FROM active_account_restrictions
+
+            WHERE scope = %s
+
+            AND moodle_id = %s
+
+            AND telegram_id = %s
+        """, (
+            scope,
+            moodle_id,
+            telegram_id
+        ))
+
+        row = cur.fetchone()
+
+        return dict(row) if row else None
+
+
+async def ac_show_record(
+    context,
+    admin_id,
+    scope,
+    moodle_id,
+    telegram_id
+):
+
+    item = await ac_bg(
+        ac_get_record,
+        admin_id,
+        scope,
+        moodle_id,
+        telegram_id
+    )
+
+    if not item:
+
+        await ac_show_list(
+            context,
+            admin_id
+        )
+
+        return
+
+    text = (
+        "🚫 تفاصيل الحظر\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"النوع: {AC_SCOPES[scope]}\n\n"
+
+        f"الرقم الجامعي: "
+        f"{item['university_number'] or 'غير متوفر'}\n\n"
+
+        f"Moodle ID: {moodle_id}\n\n"
+
+        f"المدة المتبقية: "
+        f"{ac.format_remaining(item['expires_at'])}\n\n"
+
+        f"السبب: "
+        f"{item['reason'] or 'غير محدد'}"
+    )
+
+    if scope == "pair":
+
+        text += (
+            f"\n\nTelegram ID: {telegram_id}"
+        )
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK([
+            [
+                AB(
+                    "🔓 فك الحظر",
+                    callback_data=(
+                        f"mod_ac_remove_"
+                        f"{scope}_"
+                        f"{moodle_id}_"
+                        f"{telegram_id}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "📋 سجل الحظر",
+                    callback_data=(
+                        f"mod_ac_history_{moodle_id}"
+                    )
+                )
+            ],
+            *ac_back()
+        ])
+    )
+
+
+# ==========================================
+# UNBLOCK CONFIRMATION
+# ==========================================
+
+async def ac_ask_remove(
+    context,
+    admin_id,
+    scope,
+    moodle_id,
+    telegram_id
+):
+
+    item = await ac_bg(
+        ac_get_record,
+        admin_id,
+        scope,
+        moodle_id,
+        telegram_id
+    )
+
+    if not item:
+
+        await ac_show_list(
+            context,
+            admin_id
+        )
+
+        return
+
+    nonce = _ac_secrets.token_hex(5)
+
+    context.user_data["mod_step"] = (
+        "ac_remove"
+    )
+
+    context.user_data["mod_draft"] = {
+        "scope": scope,
+        "moodle_id": moodle_id,
+        "telegram_id": telegram_id,
+        "nonce": nonce
+    }
+
+    await ac_render(
+        context,
+        admin_id,
+        (
+            "🔓 فك الحظر\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            f"{AC_SCOPES[scope]}\n\n"
+
+            "هل تريد إزالة هذا الحظر؟"
+        ),
+        AK([
+            [
+                AB(
+                    "✅ تأكيد فك الحظر",
+                    callback_data=(
+                        f"mod_ac_unblock_{nonce}"
+                    )
+                )
+            ],
+            [
+                AB(
+                    "❌ إلغاء",
+                    callback_data="mod_ac_list_0"
+                )
+            ]
+        ])
+    )
+
+
+async def ac_remove_block(
+    context,
+    admin_id,
+    nonce
+):
+
+    ac.require_admin(admin_id)
+
+    draft = ac_draft(context)
+
+    if not draft:
+        return
+
+    if context.user_data.get(
+        "mod_step"
+    ) != "ac_remove":
+        return
+
+    if draft.get("nonce") != nonce:
+        return
+
+    removed = await ac_bg(
+        ac.remove_restriction,
+        admin_id,
+        draft["scope"],
+        draft["moodle_id"],
+        draft["telegram_id"]
+    )
+
+    ac_clear(context)
+
+    await ac_render(
+        context,
+        admin_id,
+        (
+            "✅ تم فك الحظر."
+            if removed else
+            "الحظر غير موجود."
+        ),
+        AK(ac_back())
+    )
+
+
+# ==========================================
+# RESTRICTION HISTORY
+# ==========================================
+
+async def ac_show_history(
+    context,
+    admin_id,
+    moodle_id
+):
+
+    records = await ac_bg(
+        ac.get_restriction_history,
+        admin_id,
+        moodle_id
+    )
+
+    text = (
+        "📋 سجل الحظر\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+    )
+
+    for item in records[:10]:
+
+        action = (
+            "🚫 حظر"
+            if item["action"] == "blocked"
+            else "🔓 فك الحظر"
+        )
+
+        date = item["created_at"].astimezone(
+            Config.TIMEZONE
+        ).strftime("%d/%m/%Y - %H:%M")
+
+        text += (
+            f"{action}\n"
+
+            f"{AC_SCOPES[item['scope']]}\n"
+
+            f"📅 {date}\n"
+
+            f"السبب: "
+            f"{(item['reason'] or 'غير محدد')[:150]}\n\n"
+        )
+
+    if not records:
+
+        text += "لا توجد عمليات سابقة."
+
+    await ac_render(
+        context,
+        admin_id,
+        text,
+        AK(ac_back())
+    )
+
+
+# ==========================================
+# ADVANCED MODERATION CALLBACKS
+# ==========================================
+
+async def handle_moderation_callback(
+    update,
+    context
+):
+
+    query = update.callback_query
+
+    if not query:
+        return False
+
+    data = query.data or ""
+
+    if not data.startswith("mod_ac_"):
+
+        ac_clear(context)
+
+        return await _old_mod_callback(
+            update,
+            context
+        )
+
+    if not ac_authorized(update):
+
+        await query.answer(
+            "غير مصرح لك.",
+            show_alert=True
+        )
+
+        return True
+
+    admin_id = update.effective_user.id
+
+    await query.answer()
+
+    action = data.removeprefix(
+        "mod_ac_"
+    )
+
+    if action.startswith("pick_"):
+
+        await ac_show_options(
+            context,
+            admin_id,
+            int(action[5:])
+        )
+
+    elif action.startswith("begin_"):
+
+        scope, target_id = (
+            action[6:].split("_", 1)
+        )
+
+        await ac_start(
+            context,
+            admin_id,
+            scope,
+            int(target_id)
+        )
+
+    elif action.startswith("list_"):
+
+        await ac_show_list(
+            context,
+            admin_id,
+            int(action[5:])
+        )
+
+    elif action.startswith("view_"):
+
+        scope, mid, tid = (
+            action[5:].split("_", 2)
+        )
+
+        await ac_show_record(
+            context,
+            admin_id,
+            scope,
+            int(mid),
+            int(tid)
+        )
+
+    elif action.startswith("remove_"):
+
+        scope, mid, tid = (
+            action[7:].split("_", 2)
+        )
+
+        await ac_ask_remove(
+            context,
+            admin_id,
+            scope,
+            int(mid),
+            int(tid)
+        )
+
+    elif action.startswith("unblock_"):
+
+        await ac_remove_block(
+            context,
+            admin_id,
+            action[8:]
+        )
+
+    elif action.startswith("history_"):
+
+        ac_clear(context)
+
+        await ac_show_history(
+            context,
+            admin_id,
+            int(action[8:])
+        )
+
+    else:
+
+        draft = ac_draft(context)
+
+        step = context.user_data.get(
+            "mod_step", ""
+        )
+
+        if not draft or not step.startswith("ac_"):
+            return True
+
+        if action == "durations":
+
+            await ac_show_duration(
+                context,
+                admin_id
+            )
+
+        elif action == "custom":
+
+            if step != "ac_duration":
+                return True
+
+            await ac_custom_duration(
+                context,
+                admin_id
+            )
+
+        elif action.startswith("duration_"):
+
+            if step != "ac_duration":
+                return True
+
+            value = action[9:]
+
+            if value not in AC_DURATIONS:
+                return True
+
+            draft["duration"] = (
+                None
+                if value == "permanent"
+                else int(value)
+            )
+
+            await ac_ask_reason(
+                context,
+                admin_id
+            )
+
+        elif action == "reason":
+
+            await ac_ask_reason(
+                context,
+                admin_id
+            )
+
+        elif action == "skip":
+
+            if step != "ac_reason":
+                return True
+
+            draft["reason"] = ""
+
+            await ac_show_confirm(
+                context,
+                admin_id
+            )
+
+        elif action == "notify":
+
+            if step != "ac_confirm":
+                return True
+
+            draft["notify"] = (
+                not draft["notify"]
+            )
+
+            await ac_show_confirm(
+                context,
+                admin_id
+            )
+
+        elif action.startswith("confirm_"):
+
+            await ac_confirm_block(
+                context,
+                admin_id,
+                action[8:]
+            )
+
+    return True
+
+
+# ==========================================
+# ADVANCED MODERATION TEXT INPUT
+# ==========================================
+
+async def handle_moderation_message(
+    update,
+    context
+):
+
+    step = context.user_data.get(
+        "mod_step", ""
+    )
+
+    if not step.startswith("ac_"):
+
+        return await _old_mod_message(
+            update,
+            context
+        )
+
+    if not ac_authorized(update):
+        return False
+
+    if not update.message:
+        return False
+
+    admin_id = update.effective_user.id
+
+    draft = ac_draft(context)
+
+    if not draft:
+        return False
+
+    if step not in (
+        "ac_custom",
+        "ac_reason"
+    ):
+        return False
+
+    text = (
+        update.message.text or ""
+    ).strip()
+
+    try:
+
+        if not text:
+
+            raise ValueError(
+                "أدخل البيانات كنص."
+            )
+
+        if step == "ac_custom":
+
+            draft["duration"] = (
+                ac_parse_duration(text)
+            )
+
+        elif step == "ac_reason":
+
+            draft["reason"] = text[:1000]
+
+        try:
+
+            await ac_delete_input(
+                update,
+                context
+            )
+
+        except ACError:
+            pass
+
+        if step == "ac_custom":
+
+            await ac_ask_reason(
+                context,
+                admin_id
+            )
+
+        else:
+
+            await ac_show_confirm(
+                context,
+                admin_id
+            )
+
+    except ValueError as error:
+
+        await ac_render(
+            context,
+            admin_id,
+            f"⚠️ {error}\n\nحاول مرة أخرى.",
+            AK([
+                [
+                    AB(
+                        "❌ إلغاء",
+                        callback_data="mod_ac_list_0"
+                    )
+                ]
+            ])
+        )
+
+    return True
