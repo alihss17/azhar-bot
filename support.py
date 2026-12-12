@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import threading
 
 from telegram import InlineKeyboardButton as B
 from telegram import InlineKeyboardMarkup as K
@@ -9,11 +10,18 @@ from telegram.error import TelegramError
 from config import Config
 from database import database
 from keyboards import is_admin
-from interface import render, delete_input
+
+from interface import (
+    render,
+    delete_input,
+    send_independent,
+    send_independent_message
+)
 
 
 # ==========================================
-# AZHAR SUPPORT
+# AZHAR PLUS 2.1
+# ADVANCED SUPPORT ENGINE
 # ==========================================
 
 logger = logging.getLogger(__name__)
@@ -25,6 +33,9 @@ MAX_DRAFT_MESSAGES = 12
 MAX_DRAFT_TEXT = 24000
 MAX_OPEN_TICKETS = 5
 
+_schema_lock = threading.Lock()
+_schema_ready = False
+
 CATEGORIES = {
     "link": "مشكلة في ربط الحساب",
     "stolen": "الحساب مرتبط بشخص آخر",
@@ -35,10 +46,10 @@ CATEGORIES = {
 }
 
 STATUSES = {
-    "open": "جديد 🟡",
-    "processing": "قيد المعالجة 🔵",
-    "waiting_student": "بانتظار رد الطالب 🟠",
-    "closed": "مغلق ✅"
+    "open": "🟡 جديد",
+    "processing": "🔵 قيد المعالجة",
+    "waiting_student": "🟠 بانتظار رد الطالب",
+    "closed": "✅ مغلق"
 }
 
 MEDIA_LABELS = {
@@ -50,12 +61,86 @@ MEDIA_LABELS = {
 
 
 # ==========================================
+# DATABASE MIGRATION
+# ==========================================
+
+def init_support():
+
+    global _schema_ready
+
+    if _schema_ready:
+        return
+
+    with _schema_lock:
+
+        if _schema_ready:
+            return
+
+        with database() as cur:
+
+            cur.execute("""
+                SELECT pg_advisory_xact_lock(
+                    hashtext('azhar_support_v21')
+                )
+            """)
+
+            cur.execute("""
+                ALTER TABLE support_tickets
+
+                ADD COLUMN IF NOT EXISTS
+                    public_status TEXT DEFAULT NULL;
+
+                CREATE TABLE IF NOT EXISTS
+                    support_status_history (
+
+                    id BIGSERIAL PRIMARY KEY,
+
+                    ticket_id BIGINT NOT NULL
+                        REFERENCES support_tickets(id)
+                        ON DELETE CASCADE,
+
+                    actor_id BIGINT NOT NULL,
+
+                    old_status TEXT,
+
+                    new_status TEXT NOT NULL,
+
+                    old_public_status TEXT,
+
+                    new_public_status TEXT,
+
+                    action TEXT NOT NULL,
+
+                    created_at TIMESTAMPTZ
+                        NOT NULL DEFAULT NOW()
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                    idx_support_status_history_ticket
+
+                ON support_status_history(
+                    ticket_id,
+                    id DESC
+                );
+            """)
+
+        _schema_ready = True
+
+        print(
+            "Azhar Plus 2.1 Support initialized!",
+            flush=True
+        )
+
+
+# ==========================================
 # HELPERS
 # ==========================================
 
 async def bg(function, *args):
+
     return await asyncio.to_thread(
-        function, *args
+        function,
+        *args
     )
 
 
@@ -76,9 +161,7 @@ def private(update):
 
 def short(value, limit=100):
 
-    return str(
-        value or ""
-    ).strip()[:limit]
+    return str(value or "").strip()[:limit]
 
 
 def text_size(value):
@@ -98,16 +181,26 @@ def format_date(value):
     ).strftime("%d/%m/%Y - %H:%M")
 
 
+def status_label(status):
+
+    return STATUSES.get(
+        status,
+        "غير محدد"
+    )
+
+
 def clear_support_flow(context):
 
     for key in (
         "support_step",
         "support_draft",
-        "support_target"
+        "support_target",
+        "support_status_draft"
     ):
 
         context.user_data.pop(
-            key, None
+            key,
+            None
         )
 
 
@@ -158,6 +251,33 @@ def admin_back():
             )
         ]
     ]
+
+
+def ticket_back(ticket_id, admin_mode=False):
+
+    prefix = "asup" if admin_mode else "sup"
+
+    return [
+        [
+            B(
+                "↩ العودة للطلب",
+                callback_data=f"{prefix}_open_{ticket_id}"
+            )
+        ]
+    ]
+
+
+def can_reply(ticket, admin_mode=False):
+
+    if admin_mode:
+
+        return ticket["status"] != "closed"
+
+    # The student sees only the published state.
+    # An internally closed ticket does not reveal
+    # its status through the reply button.
+
+    return ticket.get("public_status") != "closed"
 
 
 # ==========================================
@@ -236,6 +356,103 @@ def get_identity(telegram_id):
 
 
 # ==========================================
+# STATUS AUDIT HISTORY
+# ==========================================
+
+def record_status_history(
+    cur,
+    ticket_id,
+    actor_id,
+    old_status,
+    new_status,
+    old_public_status,
+    new_public_status,
+    action
+):
+
+    cur.execute("""
+        INSERT INTO support_status_history (
+
+            ticket_id,
+            actor_id,
+            old_status,
+            new_status,
+            old_public_status,
+            new_public_status,
+            action
+
+        )
+
+        VALUES (
+            %s, %s, %s, %s,
+            %s, %s, %s
+        )
+    """, (
+        ticket_id,
+        actor_id,
+        old_status,
+        new_status,
+        old_public_status,
+        new_public_status,
+        action
+    ))
+
+
+def get_status_history(
+    admin_id,
+    ticket_id,
+    page=0
+):
+
+    require_admin(admin_id)
+    init_support()
+
+    page = max(0, int(page))
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM support_status_history
+
+            WHERE ticket_id = %s
+        """, (ticket_id,))
+
+        total = cur.fetchone()["total"]
+
+        maximum = max(
+            0,
+            (total - 1) // PAGE_SIZE
+        )
+
+        page = min(page, maximum)
+
+        cur.execute("""
+            SELECT *
+
+            FROM support_status_history
+
+            WHERE ticket_id = %s
+
+            ORDER BY id DESC
+
+            LIMIT %s OFFSET %s
+        """, (
+            ticket_id,
+            PAGE_SIZE,
+            page * PAGE_SIZE
+        ))
+
+        rows = [
+            dict(row)
+            for row in cur.fetchall()
+        ]
+
+    return rows, page, maximum
+
+
+# ==========================================
 # CREATE SUPPORT TICKET
 # ==========================================
 
@@ -246,8 +463,9 @@ def create_ticket(
     draft
 ):
 
-    category = draft["category"]
+    init_support()
 
+    category = draft["category"]
     messages = draft["messages"]
 
     if category not in CATEGORIES:
@@ -264,11 +482,11 @@ def create_ticket(
         for m in messages
     ) > MAX_DRAFT_TEXT:
 
-        raise ValueError("النص طويل جداً.")
+        raise ValueError(
+            "النص طويل جداً."
+        )
 
     with database() as cur:
-
-        # Prevent simultaneous ticket creation.
 
         cur.execute("""
             SELECT pg_advisory_xact_lock(
@@ -290,8 +508,8 @@ def create_ticket(
         if cur.fetchone()["total"] >= MAX_OPEN_TICKETS:
 
             raise ValueError(
-                "لديك عدة طلبات مفتوحة بالفعل. "
-                "تابع طلباتك الحالية أولاً."
+                "لديك عدة طلبات قيد المتابعة. "
+                "استخدم طلباتك الحالية أولاً."
             )
 
         cur.execute("""
@@ -334,13 +552,15 @@ def create_ticket(
                 student_name,
                 university_number,
                 claimed_university_number,
-                category
+                category,
+                public_status
 
             )
 
             VALUES (
                 %s, %s, %s, %s,
-                %s, %s, %s, %s
+                %s, %s, %s, %s,
+                NULL
             )
 
             RETURNING *
@@ -385,6 +605,17 @@ def create_ticket(
                 item["file_id"]
             ))
 
+        record_status_history(
+            cur,
+            ticket["id"],
+            telegram_id,
+            None,
+            ticket["status"],
+            None,
+            None,
+            "created"
+        )
+
     return ticket
 
 
@@ -400,6 +631,8 @@ def get_ticket(
 
     if admin_mode:
         require_admin(actor_id)
+
+    init_support()
 
     with database() as cur:
 
@@ -434,7 +667,7 @@ def get_ticket(
 
 
 # ==========================================
-# SUPPORT MESSAGE HISTORY
+# MESSAGE HISTORY
 # ==========================================
 
 def get_history(
@@ -483,9 +716,7 @@ def get_history(
 
             ORDER BY id DESC
 
-            LIMIT %s
-
-            OFFSET %s
+            LIMIT %s OFFSET %s
         """, (
             ticket_id,
             HISTORY_SIZE,
@@ -514,7 +745,18 @@ def add_reply(
     if admin_mode:
         require_admin(actor_id)
 
+    init_support()
+
     with database() as cur:
+
+        if not admin_mode:
+
+            cur.execute("""
+                SELECT pg_advisory_xact_lock(
+                    hashtext('azhar_support'),
+                    hashtext(%s)
+                )
+            """, (str(actor_id),))
 
         cur.execute("""
             SELECT *
@@ -543,20 +785,13 @@ def add_reply(
 
             raise PermissionError()
 
-        if ticket["status"] == "closed":
+        if not can_reply(ticket, admin_mode):
 
             raise ValueError(
-                "هذا الطلب مغلق."
+                "لا يمكن إضافة رد لهذا الطلب حالياً."
             )
 
         if not admin_mode:
-
-            cur.execute("""
-                SELECT pg_advisory_xact_lock(
-                    hashtext('azhar_support'),
-                    hashtext(%s)
-                )
-            """, (str(actor_id),))
 
             cur.execute("""
                 SELECT COUNT(*) AS total
@@ -578,7 +813,8 @@ def add_reply(
                 )
 
         role = (
-            "admin" if admin_mode
+            "admin"
+            if admin_mode
             else "student"
         )
 
@@ -607,48 +843,79 @@ def add_reply(
             content["file_id"]
         ))
 
-        status = (
+        new_status = (
             "waiting_student"
             if admin_mode
             else "processing"
         )
 
+        # Automatic internal changes do not publish
+        # or modify the public status.
+
         cur.execute("""
             UPDATE support_tickets
 
             SET
+
                 status = %s,
 
                 updated_at = NOW(),
 
+                closed_at = NULL,
+
                 assigned_admin = CASE
-                    WHEN %s
-                    THEN %s
+
+                    WHEN %s THEN %s
+
                     ELSE assigned_admin
+
                 END
 
             WHERE id = %s
+
+            RETURNING *
         """, (
-            status,
+            new_status,
             admin_mode,
             actor_id,
             ticket_id
         ))
 
-    return ticket
+        updated = dict(
+            cur.fetchone()
+        )
+
+        if ticket["status"] != new_status:
+
+            record_status_history(
+                cur,
+                ticket_id,
+                actor_id,
+                ticket["status"],
+                new_status,
+                ticket.get("public_status"),
+                updated.get("public_status"),
+                "admin_reply"
+                if admin_mode
+                else "student_reply"
+            )
+
+    return updated
 
 
 # ==========================================
-# TICKET STATUS
+# CHANGE STATUS AND PRIVACY
 # ==========================================
 
 def change_status(
     admin_id,
     ticket_id,
-    status
+    status,
+    visibility="hidden"
 ):
 
     require_admin(admin_id)
+    init_support()
 
     if status not in STATUSES:
 
@@ -656,22 +923,60 @@ def change_status(
             "حالة الطلب غير صالحة."
         )
 
+    if visibility not in (
+        "hidden",
+        "silent",
+        "notify"
+    ):
+
+        raise ValueError(
+            "خيار الخصوصية غير صالح."
+        )
+
+    public_status = (
+        None
+        if visibility == "hidden"
+        else status
+    )
+
     with database() as cur:
+
+        cur.execute("""
+            SELECT *
+
+            FROM support_tickets
+
+            WHERE id = %s
+
+            FOR UPDATE
+        """, (ticket_id,))
+
+        old = cur.fetchone()
+
+        if not old:
+            return None
 
         cur.execute("""
             UPDATE support_tickets
 
             SET
+
                 status = %s,
+
+                public_status = %s,
 
                 assigned_admin = %s,
 
                 updated_at = NOW(),
 
                 closed_at = CASE
+
                     WHEN %s = 'closed'
-                    THEN NOW()
+
+                    THEN COALESCE(closed_at, NOW())
+
                     ELSE NULL
+
                 END
 
             WHERE id = %s
@@ -679,14 +984,28 @@ def change_status(
             RETURNING *
         """, (
             status,
+            public_status,
             admin_id,
             status,
             ticket_id
         ))
 
-        row = cur.fetchone()
+        updated = dict(
+            cur.fetchone()
+        )
 
-        return dict(row) if row else None
+        record_status_history(
+            cur,
+            ticket_id,
+            admin_id,
+            old["status"],
+            status,
+            old.get("public_status"),
+            public_status,
+            visibility
+        )
+
+    return updated
 
 
 # ==========================================
@@ -701,20 +1020,27 @@ def list_tickets(
     admin_mode=False
 ):
 
+    if admin_mode:
+        require_admin(actor_id)
+
+    init_support()
+
     conditions = []
     params = []
 
-    if admin_mode:
-
-        require_admin(actor_id)
-
-    else:
+    if not admin_mode:
 
         conditions.append(
             "telegram_id = %s"
         )
 
         params.append(actor_id)
+
+        # Internal status filters must not leak
+        # private ticket information.
+
+        mode = "all"
+        search = ""
 
     if mode == "active":
 
@@ -733,7 +1059,6 @@ def list_tickets(
     if search:
 
         search = str(search).strip()[:100]
-
         pattern = f"%{search}%"
 
         conditions.append("""
@@ -767,10 +1092,17 @@ def list_tickets(
 
     where = (
         " WHERE " + " AND ".join(conditions)
-        if conditions else ""
+        if conditions
+        else ""
     )
 
     page = max(0, int(page))
+
+    ordering = (
+        "updated_at DESC, id DESC"
+        if admin_mode
+        else "id DESC"
+    )
 
     with database() as cur:
 
@@ -789,20 +1121,16 @@ def list_tickets(
 
         page = min(page, maximum)
 
-        cur.execute("""
-            SELECT *
-
-            FROM support_tickets
-        """ + where + """
-            ORDER BY updated_at DESC, id DESC
-
-            LIMIT %s
-
-            OFFSET %s
-        """, tuple(params) + (
-            PAGE_SIZE,
-            page * PAGE_SIZE
-        ))
+        cur.execute(
+            "SELECT * FROM support_tickets"
+            + where
+            + f" ORDER BY {ordering}"
+            + " LIMIT %s OFFSET %s",
+            tuple(params) + (
+                PAGE_SIZE,
+                page * PAGE_SIZE
+            )
+        )
 
         tickets = [
             dict(row)
@@ -819,6 +1147,7 @@ def list_tickets(
 def get_support_stats(admin_id):
 
     require_admin(admin_id)
+    init_support()
 
     result = {
         status: 0
@@ -839,19 +1168,19 @@ def get_support_stats(admin_id):
 
         for row in cur.fetchall():
 
-            result[row["status"]] = (
-                row["total"]
-            )
+            if row["status"] in result:
+
+                result[row["status"]] = row["total"]
 
     return result
 
 
 # ==========================================
-# SEND CONTENT TO TELEGRAM
+# INDEPENDENT TELEGRAM MESSAGES
 # ==========================================
 
 async def send_content(
-    bot,
+    context,
     chat_id,
     content,
     keyboard=None
@@ -866,27 +1195,27 @@ async def send_content(
 
     if kind == "text":
 
-        return await bot.send_message(
-            chat_id=chat_id,
-            text=body,
-            reply_markup=keyboard,
-            disable_web_page_preview=True
+        return await send_independent_message(
+            context,
+            chat_id,
+            body,
+            keyboard=keyboard
         )
 
-    methods = {
-        "photo": bot.send_photo,
-        "video": bot.send_video,
-        "document": bot.send_document
-    }
-
-    if kind not in methods:
+    if kind not in (
+        "photo",
+        "video",
+        "document"
+    ):
 
         raise ValueError(
             "نوع الرسالة غير مدعوم."
         )
 
-    return await methods[kind](
-        chat_id=chat_id,
+    return await send_independent(
+        context,
+        chat_id,
+        f"send_{kind}",
         **{
             kind: content["file_id"],
             "caption": body,
@@ -896,7 +1225,7 @@ async def send_content(
 
 
 # ==========================================
-# ADMIN NOTIFICATIONS
+# STUDENT IDENTITY DISPLAY
 # ==========================================
 
 def identity_text(ticket):
@@ -906,17 +1235,16 @@ def identity_text(ticket):
     )
 
     text = (
-        f"الاسم الجامعي: "
+        f"👤 الاسم الجامعي: "
         f"{short(ticket.get('student_name'), 150) or 'غير مرتبط'}\n"
 
-        f"الرقم الجامعي: "
+        f"🎓 الرقم الجامعي: "
         f"{short(ticket.get('university_number'), 50) or 'غير متوفر'}\n"
 
         f"اسم تيليجرام: "
         f"{short(ticket.get('telegram_name'), 150) or 'غير متوفر'}\n"
 
-        f"Telegram ID: "
-        f"{ticket['telegram_id']}\n"
+        f"Telegram ID: {ticket['telegram_id']}\n"
 
         f"المستخدم: "
         f"{'@' + username if username else 'غير متوفر'}\n"
@@ -936,52 +1264,7 @@ def identity_text(ticket):
     return text
 
 
-async def notify_admins(
-    context,
-    ticket,
-    content,
-    new=True
-):
-
-    ticket_id = ticket["id"]
-
-    title = (
-        "📩 طلب دعم جديد"
-        if new else
-        "💬 رد جديد من الطالب"
-    )
-
-    text = (
-        f"{title} — #{ticket_id}\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"النوع: "
-        f"{CATEGORIES[ticket['category']]}\n\n"
-
-        f"{identity_text(ticket)}\n"
-
-        f"التاريخ: "
-        f"{format_date(ticket['created_at'])}\n\n"
-
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"{short(content.get('body'), 1200)}"
-    )
-
-    if content.get("kind") != "text":
-
-        text += "\n\n📎 يوجد مرفق."
-
-    rows = [
-        [
-            B(
-                "📂 فتح الطلب",
-                callback_data=(
-                    f"asup_open_{ticket_id}"
-                )
-            )
-        ]
-    ]
+def contact_button(ticket):
 
     username = ticket.get(
         "telegram_username"
@@ -995,22 +1278,77 @@ async def notify_admins(
         )
     ):
 
-        rows.append([
+        return [
             B(
                 "💬 التواصل عبر تيليجرام",
                 url=f"https://t.me/{username}"
             )
-        ])
+        ]
+
+    return None
+
+
+# ==========================================
+# ADMIN NOTIFICATIONS
+# ==========================================
+
+async def notify_admins(
+    context,
+    ticket,
+    content,
+    new=True
+):
+
+    ticket_id = ticket["id"]
+
+    title = (
+        "📩 طلب دعم جديد"
+        if new
+        else "💬 رد جديد من الطالب"
+    )
+
+    text = (
+        f"{title} — #{ticket_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"النوع: {CATEGORIES[ticket['category']]}\n\n"
+
+        f"{identity_text(ticket)}\n"
+
+        f"التاريخ: {format_date(ticket['created_at'])}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"{short(content.get('body'), 1000)}"
+    )
+
+    if content.get("kind") != "text":
+
+        text += "\n\n📎 يوجد مرفق."
+
+    rows = [
+        [
+            B(
+                "📂 فتح الطلب",
+                callback_data=f"asup_open_{ticket_id}"
+            )
+        ]
+    ]
+
+    contact = contact_button(ticket)
+
+    if contact:
+        rows.append(contact)
 
     for admin_id in Config.ADMIN_IDS:
 
         try:
 
-            await context.bot.send_message(
-                chat_id=int(admin_id),
-                text=text,
-                reply_markup=K(rows),
-                disable_web_page_preview=True
+            await send_independent_message(
+                context,
+                int(admin_id),
+                text,
+                keyboard=K(rows)
             )
 
         except TelegramError as error:
@@ -1048,9 +1386,7 @@ async def show_support(
         rows.append([
             B(
                 f"{icons[key]} {label}",
-                callback_data=(
-                    f"sup_new_{key}"
-                )
+                callback_data=f"sup_new_{key}"
             )
         ])
 
@@ -1076,7 +1412,9 @@ async def show_support(
             "🎧 الدعم والمساعدة\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
 
-            "كيف يمكننا مساعدتك؟"
+            "كيف يمكننا مساعدتك؟\n\n"
+
+            "اختر نوع المشكلة أو تابع طلباتك السابقة."
         ),
         K(rows)
     )
@@ -1125,8 +1463,9 @@ async def start_ticket(
                 "🎧 الدعم والمساعدة\n"
                 "━━━━━━━━━━━━━━━━━━\n\n"
 
-                "أدخل الرقم الجامعي المتعلق "
-                "بالمشكلة."
+                "أدخل الرقم الجامعي المتعلق بالمشكلة.\n\n"
+
+                "لا ترسل كلمة المرور."
             ),
             K([
                 [
@@ -1184,30 +1523,31 @@ async def show_compose(
         "✍️ إنشاء طلب دعم\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"النوع: "
-        f"{CATEGORIES[draft['category']]}\n\n"
+        f"النوع: {CATEGORIES[draft['category']]}\n\n"
 
-        "اشرح المشكلة، ويمكنك إضافة "
-        "صور أو ملفات.\n\n"
+        "اشرح المشكلة، ويمكنك إضافة صور أو ملفات.\n\n"
 
         "سيصل طلبك وبيانات حسابك المتاحة "
         "إلى فريق الدعم.\n\n"
 
-        "لا ترسل كلمة مرورك أو رموز التحقق."
+        "لا ترسل كلمات مرور أو رموز تحقق."
     )
 
     if messages:
 
         text += (
-            f"\n\n📎 عدد الرسائل المضافة: "
-            f"{len(messages)}"
+            f"\n\n📎 عدد الرسائل: {len(messages)}"
         )
 
         latest = messages[-1]
 
+        body = (
+            short(latest["body"], 400)
+            or MEDIA_LABELS[latest["kind"]]
+        )
+
         text += (
-            "\n\nآخر محتوى:\n"
-            f"{short(latest['body'], 400) or MEDIA_LABELS[latest['kind']]}"
+            f"\n\nآخر محتوى:\n{body}"
         )
 
     rows = []
@@ -1342,9 +1682,7 @@ async def submit_ticket(
             [
                 B(
                     "📂 متابعة الطلب",
-                    callback_data=(
-                        f"sup_open_{ticket_id}"
-                    )
+                    callback_data=f"sup_open_{ticket_id}"
                 )
             ],
             *student_back()
@@ -1370,76 +1708,70 @@ async def show_admin_support(
         admin_id
     )
 
+    total = sum(
+        stats.values()
+    )
+
     text = (
-        "🎧 مركز الدعم\n"
+        "🎧 AZHAR SUPPORT\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"📂 إجمالي الطلبات: {total}\n\n"
 
         f"🟡 طلبات جديدة: {stats['open']}\n\n"
 
         f"🔵 قيد المعالجة: {stats['processing']}\n\n"
 
-        f"🟠 بانتظار الطالب: "
-        f"{stats['waiting_student']}\n\n"
+        f"🟠 بانتظار الطالب: {stats['waiting_student']}\n\n"
 
-        f"✅ طلبات مغلقة: {stats['closed']}"
+        f"✅ الطلبات المغلقة: {stats['closed']}\n\n"
+
+        "🔒 الحالات داخلية ما لم تنشرها للطالب."
     )
+
+    rows = []
+
+    for status, label in STATUSES.items():
+
+        rows.append([
+            B(
+                f"{label} ({stats[status]})",
+                callback_data=f"asup_list_{status}_0"
+            )
+        ])
+
+    rows.extend([
+        [
+            B(
+                "📂 جميع الطلبات",
+                callback_data="asup_list_all_0"
+            )
+        ],
+        [
+            B(
+                "🔎 البحث عن طلب",
+                callback_data="asup_search"
+            )
+        ],
+        [
+            B(
+                "🔄 تحديث",
+                callback_data="asup_menu"
+            )
+        ],
+        [
+            B(
+                "↩ لوحة الإدارة",
+                callback_data="admin"
+            )
+        ]
+    ])
 
     await render(
         context,
         admin_id,
         text,
-        K([
-            [
-                B(
-                    f"📩 الطلبات الجديدة ({stats['open']})",
-                    callback_data="asup_list_open_0"
-                )
-            ],
-            [
-                B(
-                    "⏳ قيد المعالجة",
-                    callback_data="asup_list_processing_0"
-                )
-            ],
-            [
-                B(
-                    "🟠 بانتظار الطالب",
-                    callback_data=(
-                        "asup_list_waiting_student_0"
-                    )
-                )
-            ],
-            [
-                B(
-                    "✅ الطلبات المغلقة",
-                    callback_data="asup_list_closed_0"
-                )
-            ],
-            [
-                B(
-                    "📂 جميع الطلبات",
-                    callback_data="asup_list_all_0"
-                )
-            ],
-            [
-                B(
-                    "🔎 البحث عن طلب",
-                    callback_data="asup_search"
-                )
-            ],
-            [
-                B(
-                    "🔄 تحديث",
-                    callback_data="asup_menu"
-                )
-            ],
-            [
-                B(
-                    "↩ لوحة الإدارة",
-                    callback_data="admin"
-                )
-            ]
-        ])
+        K(rows)
     )
 
 
@@ -1461,7 +1793,11 @@ async def show_ticket_list(
 
     search = ""
 
-    if admin_mode and mode == "search":
+    if not admin_mode:
+
+        mode = "all"
+
+    elif mode == "search":
 
         search = context.user_data.get(
             "support_search",
@@ -1492,20 +1828,20 @@ async def show_ticket_list(
 
         tid = ticket["id"]
 
-        category = CATEGORIES[
-            ticket["category"]
-        ]
-
-        status = STATUSES[
-            ticket["status"]
-        ]
+        category = CATEGORIES.get(
+            ticket["category"],
+            "طلب دعم"
+        )
 
         text += (
             f"#{tid} — {category}\n"
-            f"{status}\n"
         )
 
         if admin_mode:
+
+            text += (
+                f"{status_label(ticket['status'])}\n"
+            )
 
             name = (
                 ticket.get("student_name")
@@ -1513,16 +1849,30 @@ async def show_ticket_list(
                 or "طالب"
             )
 
-            text += f"👤 {short(name, 60)}\n"
+            text += (
+                f"👤 {short(name, 60)}\n"
+            )
+
+            if ticket.get("public_status"):
+
+                text += "👁 الحالة منشورة\n"
+
+            else:
+
+                text += "🔒 الحالة مخفية\n"
+
+        elif ticket.get("public_status"):
+
+            text += (
+                f"{status_label(ticket['public_status'])}\n"
+            )
 
         text += "\n"
 
         rows.append([
             B(
                 f"#{tid} | {category}",
-                callback_data=(
-                    f"{prefix}_open_{tid}"
-                )
+                callback_data=f"{prefix}_open_{tid}"
             )
         ])
 
@@ -1580,7 +1930,8 @@ async def show_ticket(
     actor_id,
     ticket_id,
     page=0,
-    admin_mode=False
+    admin_mode=False,
+    notice=None
 ):
 
     ticket = await bg(
@@ -1621,15 +1972,44 @@ async def show_ticket(
         f"📩 طلب الدعم #{ticket_id}\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"النوع: "
-        f"{CATEGORIES[ticket['category']]}\n\n"
-
-        f"الحالة: "
-        f"{STATUSES[ticket['status']]}\n\n"
-
-        f"التاريخ: "
-        f"{format_date(ticket['created_at'])}\n\n"
+        f"النوع: {CATEGORIES[ticket['category']]}\n\n"
     )
+
+    if admin_mode:
+
+        text += (
+            f"الحالة الداخلية: "
+            f"{status_label(ticket['status'])}\n\n"
+        )
+
+        if ticket.get("public_status"):
+
+            text += (
+                "👁 الحالة التي يراها الطالب:\n"
+
+                f"{status_label(ticket['public_status'])}\n\n"
+            )
+
+        else:
+
+            text += (
+                "🔒 الحالة مخفية عن الطالب\n\n"
+            )
+
+    elif ticket.get("public_status"):
+
+        text += (
+            f"الحالة: "
+            f"{status_label(ticket['public_status'])}\n\n"
+        )
+
+    text += (
+        f"التاريخ: {format_date(ticket['created_at'])}\n\n"
+    )
+
+    if notice and admin_mode:
+
+        text += f"{notice}\n\n"
 
     if admin_mode:
 
@@ -1656,7 +2036,7 @@ async def show_ticket(
 
         body = short(
             item["body"],
-            350
+            220
         )
 
         text += (
@@ -1664,7 +2044,7 @@ async def show_ticket(
 
             f"{format_date(item['created_at'])}\n"
 
-            f"{body or MEDIA_LABELS[item['message_type']]}\n"
+            f"{body or MEDIA_LABELS.get(item['message_type'], 'مرفق')}\n"
         )
 
         if item["file_id"]:
@@ -1675,7 +2055,7 @@ async def show_ticket(
 
         if (
             item["file_id"]
-            or len(item["body"] or "") > 350
+            or len(item["body"] or "") > 220
         ):
 
             rows.append([
@@ -1714,7 +2094,10 @@ async def show_ticket(
     if nav:
         rows.append(nav)
 
-    if ticket["status"] != "closed":
+    if can_reply(
+        ticket,
+        admin_mode
+    ):
 
         rows.append([
             B(
@@ -1727,6 +2110,27 @@ async def show_ticket(
 
     if admin_mode:
 
+        rows.extend([
+            [
+                B(
+                    "⚙️ تغيير حالة الطلب",
+                    callback_data=f"asup_states_{ticket_id}"
+                )
+            ],
+            [
+                B(
+                    "🔒 خصوصية الحالة",
+                    callback_data=f"asup_privacy_{ticket_id}"
+                )
+            ],
+            [
+                B(
+                    "📋 سجل تغييرات الحالة",
+                    callback_data=f"asup_history_{ticket_id}_0"
+                )
+            ]
+        ])
+
         if ticket.get("moodle_id"):
 
             rows.append([
@@ -1738,64 +2142,11 @@ async def show_ticket(
                 )
             ])
 
-        username = ticket.get(
-            "telegram_username"
-        )
+        contact = contact_button(ticket)
 
-        if (
-            username
-            and re.fullmatch(
-                r"[A-Za-z0-9_]{5,32}",
-                username
-            )
-        ):
+        if contact:
 
-            rows.append([
-                B(
-                    "📱 التواصل مع الطالب",
-                    url=f"https://t.me/{username}"
-                )
-            ])
-
-        if ticket["status"] == "closed":
-
-            rows.append([
-                B(
-                    "🔓 إعادة فتح الطلب",
-                    callback_data=(
-                        f"asup_status_{ticket_id}_processing"
-                    )
-                )
-            ])
-
-        else:
-
-            rows.extend([
-                [
-                    B(
-                        "🔵 قيد المعالجة",
-                        callback_data=(
-                            f"asup_status_{ticket_id}_processing"
-                        )
-                    )
-                ],
-                [
-                    B(
-                        "🟠 انتظار الطالب",
-                        callback_data=(
-                            f"asup_status_{ticket_id}_waiting_student"
-                        )
-                    )
-                ],
-                [
-                    B(
-                        "✅ إغلاق الطلب",
-                        callback_data=(
-                            f"asup_status_{ticket_id}_closed"
-                        )
-                    )
-                ]
-            ])
+            rows.append(contact)
 
     rows.append([
         B(
@@ -1821,7 +2172,376 @@ async def show_ticket(
 
 
 # ==========================================
-# VIEW FULL MESSAGE OR ATTACHMENT
+# CHOOSE TICKET STATUS
+# ==========================================
+
+async def show_status_menu(
+    context,
+    admin_id,
+    ticket_id
+):
+
+    require_admin(admin_id)
+
+    ticket = await bg(
+        get_ticket,
+        admin_id,
+        ticket_id,
+        True
+    )
+
+    if not ticket:
+
+        raise ValueError(
+            "الطلب غير موجود."
+        )
+
+    text = (
+        f"⚙️ إدارة الطلب #{ticket_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الحالة الحالية:\n"
+        f"{status_label(ticket['status'])}\n\n"
+
+        "اختر الحالة الجديدة."
+    )
+
+    rows = []
+
+    for status, label in STATUSES.items():
+
+        rows.append([
+            B(
+                label,
+                callback_data=(
+                    f"asup_status_{ticket_id}_{status}"
+                )
+            )
+        ])
+
+    rows.extend(
+        ticket_back(
+            ticket_id,
+            True
+        )
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# STATUS PRIVACY MENU
+# ==========================================
+
+async def show_status_privacy(
+    context,
+    admin_id,
+    ticket_id,
+    status
+):
+
+    require_admin(admin_id)
+
+    if status not in STATUSES:
+
+        raise ValueError(
+            "حالة الطلب غير صالحة."
+        )
+
+    ticket = await bg(
+        get_ticket,
+        admin_id,
+        ticket_id,
+        True
+    )
+
+    if not ticket:
+
+        raise ValueError(
+            "الطلب غير موجود."
+        )
+
+    text = (
+        f"🔒 خصوصية الطلب #{ticket_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الحالة المختارة:\n"
+        f"{status_label(status)}\n\n"
+
+        "هل تريد إظهار الحالة للطالب؟\n\n"
+
+        "لن تتغير الحالة قبل تأكيد أحد الخيارات."
+    )
+
+    rows = [
+        [
+            B(
+                "🔔 إظهار وإرسال إشعار",
+                callback_data=(
+                    f"asup_apply_{ticket_id}_notify_{status}"
+                )
+            )
+        ],
+        [
+            B(
+                "👁 إظهار دون إشعار",
+                callback_data=(
+                    f"asup_apply_{ticket_id}_silent_{status}"
+                )
+            )
+        ],
+        [
+            B(
+                "🔒 إخفاء الحالة",
+                callback_data=(
+                    f"asup_apply_{ticket_id}_hidden_{status}"
+                )
+            )
+        ],
+        [
+            B(
+                "❌ إلغاء",
+                callback_data=f"asup_open_{ticket_id}"
+            )
+        ]
+    ]
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# APPLY STATUS CHANGE
+# ==========================================
+
+async def apply_status(
+    context,
+    admin_id,
+    ticket_id,
+    status,
+    visibility
+):
+
+    require_admin(admin_id)
+
+    ticket = await bg(
+        change_status,
+        admin_id,
+        ticket_id,
+        status,
+        visibility
+    )
+
+    if not ticket:
+
+        raise ValueError(
+            "الطلب غير موجود."
+        )
+
+    notice = ""
+
+    if visibility == "notify":
+
+        try:
+
+            await send_independent_message(
+                context,
+                ticket["telegram_id"],
+                (
+                    f"🎧 تحديث طلب الدعم #{ticket_id}\n\n"
+
+                    f"الحالة: {status_label(status)}"
+                ),
+                keyboard=K([
+                    [
+                        B(
+                            "📂 متابعة الطلب",
+                            callback_data=(
+                                f"sup_open_{ticket_id}"
+                            )
+                        )
+                    ]
+                ])
+            )
+
+            notice = (
+                "✅ تم نشر الحالة وإرسال الإشعار."
+            )
+
+        except TelegramError:
+
+            notice = (
+                "⚠️ تم نشر الحالة داخل الطلب، "
+                "لكن تعذر إرسال الإشعار."
+            )
+
+    elif visibility == "silent":
+
+        notice = (
+            "✅ الحالة منشورة دون إرسال إشعار."
+        )
+
+    else:
+
+        notice = (
+            "✅ تم حفظ الحالة داخلياً دون إبلاغ الطالب."
+        )
+
+    await show_ticket(
+        context,
+        admin_id,
+        ticket_id,
+        0,
+        True,
+        notice
+    )
+
+
+# ==========================================
+# ADMIN STATUS HISTORY SCREEN
+# ==========================================
+
+async def show_status_history(
+    context,
+    admin_id,
+    ticket_id,
+    page=0
+):
+
+    require_admin(admin_id)
+
+    ticket = await bg(
+        get_ticket,
+        admin_id,
+        ticket_id,
+        True
+    )
+
+    if not ticket:
+
+        raise ValueError(
+            "الطلب غير موجود."
+        )
+
+    history, page, maximum = await bg(
+        get_status_history,
+        admin_id,
+        ticket_id,
+        page
+    )
+
+    labels = {
+        "created": "إنشاء الطلب",
+        "hidden": "تغيير داخلي وإخفاء",
+        "silent": "نشر دون إشعار",
+        "notify": "نشر مع طلب إرسال إشعار",
+        "admin_reply": "رد من الإدارة",
+        "student_reply": "رد من الطالب"
+    }
+
+    text = (
+        f"📋 سجل الحالة — #{ticket_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الصفحة: {page + 1}/{maximum + 1}\n\n"
+    )
+
+    for item in history:
+
+        old = (
+            status_label(item["old_status"])
+            if item["old_status"]
+            else "—"
+        )
+
+        new = status_label(
+            item["new_status"]
+        )
+
+        public = (
+            status_label(item["new_public_status"])
+            if item["new_public_status"]
+            else "🔒 مخفية"
+        )
+
+        action = labels.get(
+            item["action"],
+            item["action"]
+        )
+
+        text += (
+            f"📌 {action}\n"
+
+            f"{old} ← {new}\n"
+
+            f"الحالة المنشورة: {public}\n"
+
+            f"المستخدم: {item['actor_id']}\n"
+
+            f"{format_date(item['created_at'])}\n\n"
+        )
+
+    if not history:
+
+        text += (
+            "لا توجد تغييرات مسجلة منذ التحديث."
+        )
+
+    nav = []
+
+    if page > 0:
+
+        nav.append(
+            B(
+                "◀ السابق",
+                callback_data=(
+                    f"asup_history_{ticket_id}_{page - 1}"
+                )
+            )
+        )
+
+    if page < maximum:
+
+        nav.append(
+            B(
+                "التالي ▶",
+                callback_data=(
+                    f"asup_history_{ticket_id}_{page + 1}"
+                )
+            )
+        )
+
+    rows = []
+
+    if nav:
+        rows.append(nav)
+
+    rows.extend(
+        ticket_back(
+            ticket_id,
+            True
+        )
+    )
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# VIEW FULL MESSAGE
 # ==========================================
 
 def get_support_message(
@@ -1838,6 +2558,7 @@ def get_support_message(
     )
 
     if not ticket:
+
         raise PermissionError()
 
     with database() as cur:
@@ -1881,7 +2602,10 @@ async def start_reply(
     if not ticket:
         return
 
-    if ticket["status"] == "closed":
+    if not can_reply(
+        ticket,
+        admin_mode
+    ):
 
         await show_ticket(
             context,
@@ -1908,20 +2632,30 @@ async def start_reply(
     ] = ticket_id
 
     prefix = (
-        "asup" if admin_mode else "sup"
+        "asup"
+        if admin_mode
+        else "sup"
     )
+
+    text = (
+        f"💬 الرد على الطلب #{ticket_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "اكتب ردك أو أرسل صورة أو فيديو أو ملفاً.\n\n"
+
+        "لا ترسل كلمات مرور أو رموز تحقق."
+    )
+
+    if admin_mode:
+
+        text += (
+            "\n\n🔒 الرد لا ينشر حالة الطلب تلقائياً."
+        )
 
     await render(
         context,
         actor_id,
-        (
-            f"💬 الرد على الطلب #{ticket_id}\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-
-            "اكتب ردك أو أرسل مرفقاً.\n\n"
-
-            "لا ترسل كلمات مرور أو رموز تحقق."
-        ),
+        text,
         K([
             [
                 B(
@@ -1952,8 +2686,10 @@ async def handle_support_callback(
     data = query.data or ""
 
     if not data.startswith((
-        "sup_", "asup_"
+        "sup_",
+        "asup_"
     )):
+
         return False
 
     if not private(update):
@@ -1980,240 +2716,315 @@ async def handle_support_callback(
 
         return True
 
-    await query.answer()
+    try:
+
+        await query.answer()
+
+    except TelegramError:
+        pass
 
     prefix = (
-        "asup" if admin_mode else "sup"
+        "asup"
+        if admin_mode
+        else "sup"
     )
 
     action = data.removeprefix(
         prefix + "_"
     )
 
-    if action == "menu":
+    try:
 
-        if admin_mode:
+        if action == "menu":
 
-            await show_admin_support(
-                context,
-                actor_id
-            )
+            if admin_mode:
 
-        else:
+                await show_admin_support(
+                    context,
+                    actor_id
+                )
 
-            await show_support(
-                context,
-                actor_id
-            )
+            else:
 
-    elif action.startswith("new_"):
+                await show_support(
+                    context,
+                    actor_id
+                )
 
-        if admin_mode:
-            return True
+        elif action.startswith("new_"):
 
-        await start_ticket(
-            context,
-            actor_id,
-            action[4:]
-        )
+            if not admin_mode:
 
-    elif action == "skip":
+                await start_ticket(
+                    context,
+                    actor_id,
+                    action[4:]
+                )
 
-        if not admin_mode:
-
-            await show_compose(
-                context,
-                actor_id
-            )
-
-    elif action == "compose":
-
-        if not admin_mode:
-
-            await show_compose(
-                context,
-                actor_id
-            )
-
-    elif action == "remove":
-
-        draft = context.user_data.get(
-            "support_draft"
-        )
-
-        if (
-            not admin_mode
-            and draft
-            and draft["messages"]
+        elif action in (
+            "skip",
+            "compose"
         ):
 
-            draft["messages"].pop()
+            if not admin_mode:
 
-            await show_compose(
+                await show_compose(
+                    context,
+                    actor_id
+                )
+
+        elif action == "remove":
+
+            draft = context.user_data.get(
+                "support_draft"
+            )
+
+            if (
+                not admin_mode
+                and draft
+                and draft["messages"]
+            ):
+
+                draft["messages"].pop()
+
+                await show_compose(
+                    context,
+                    actor_id
+                )
+
+        elif action == "submit":
+
+            if not admin_mode:
+
+                await submit_ticket(
+                    update,
+                    context
+                )
+
+        elif action.startswith("list_"):
+
+            clear_support_flow(context)
+
+            mode, page = action[5:].rsplit(
+                "_",
+                1
+            )
+
+            await show_ticket_list(
                 context,
-                actor_id
-            )
-
-    elif action == "submit":
-
-        if not admin_mode:
-
-            await submit_ticket(
-                update,
-                context
-            )
-
-    elif action.startswith("list_"):
-
-        clear_support_flow(context)
-
-        mode, page = action[5:].rsplit(
-            "_", 1
-        )
-
-        await show_ticket_list(
-            context,
-            actor_id,
-            mode,
-            int(page),
-            admin_mode
-        )
-
-    elif action.startswith("open_"):
-
-        clear_support_flow(context)
-
-        await show_ticket(
-            context,
-            actor_id,
-            int(action[5:]),
-            0,
-            admin_mode
-        )
-
-    elif action.startswith("view_"):
-
-        ticket_id, page = action[5:].split(
-            "_", 1
-        )
-
-        await show_ticket(
-            context,
-            actor_id,
-            int(ticket_id),
-            int(page),
-            admin_mode
-        )
-
-    elif action.startswith("msg_"):
-
-        ticket_id, message_id = (
-            action[4:].split("_", 1)
-        )
-
-        item = await bg(
-            get_support_message,
-            actor_id,
-            int(ticket_id),
-            int(message_id),
-            admin_mode
-        )
-
-        if item:
-
-            await send_content(
-                context.bot,
                 actor_id,
-                item
+                mode,
+                int(page),
+                admin_mode
             )
 
-    elif action.startswith("reply_"):
+        elif action.startswith("open_"):
 
-        await start_reply(
-            context,
-            actor_id,
-            int(action[6:]),
-            admin_mode
-        )
+            clear_support_flow(context)
 
-    elif action == "search" and admin_mode:
+            await show_ticket(
+                context,
+                actor_id,
+                int(action[5:]),
+                0,
+                admin_mode
+            )
+
+        elif action.startswith("view_"):
+
+            ticket_id, page = action[5:].split(
+                "_",
+                1
+            )
+
+            await show_ticket(
+                context,
+                actor_id,
+                int(ticket_id),
+                int(page),
+                admin_mode
+            )
+
+        elif action.startswith("msg_"):
+
+            ticket_id, message_id = (
+                action[4:].split("_", 1)
+            )
+
+            item = await bg(
+                get_support_message,
+                actor_id,
+                int(ticket_id),
+                int(message_id),
+                admin_mode
+            )
+
+            if item:
+
+                await send_content(
+                    context,
+                    actor_id,
+                    item
+                )
+
+                await show_ticket(
+                    context,
+                    actor_id,
+                    int(ticket_id),
+                    0,
+                    admin_mode
+                )
+
+        elif action.startswith("reply_"):
+
+            await start_reply(
+                context,
+                actor_id,
+                int(action[6:]),
+                admin_mode
+            )
+
+        elif action == "search" and admin_mode:
+
+            clear_support_flow(context)
+
+            context.user_data[
+                "support_step"
+            ] = "admin_search"
+
+            await render(
+                context,
+                actor_id,
+                (
+                    "🔎 البحث عن طلب\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+
+                    "أدخل رقم الطلب أو الرقم الجامعي "
+                    "أو اسم الطالب."
+                ),
+                K(admin_back())
+            )
+
+        elif (
+            action.startswith("states_")
+            and admin_mode
+        ):
+
+            clear_support_flow(context)
+
+            await show_status_menu(
+                context,
+                actor_id,
+                int(action[7:])
+            )
+
+        elif (
+            action.startswith("privacy_")
+            and admin_mode
+        ):
+
+            clear_support_flow(context)
+
+            ticket_id = int(
+                action[8:]
+            )
+
+            ticket = await bg(
+                get_ticket,
+                actor_id,
+                ticket_id,
+                True
+            )
+
+            if ticket:
+
+                await show_status_privacy(
+                    context,
+                    actor_id,
+                    ticket_id,
+                    ticket["status"]
+                )
+
+        elif (
+            action.startswith("status_")
+            and admin_mode
+        ):
+
+            clear_support_flow(context)
+
+            ticket_id, status = (
+                action[7:].split("_", 1)
+            )
+
+            await show_status_privacy(
+                context,
+                actor_id,
+                int(ticket_id),
+                status
+            )
+
+        elif (
+            action.startswith("apply_")
+            and admin_mode
+        ):
+
+            ticket_id, visibility, status = (
+                action[6:].split("_", 2)
+            )
+
+            await apply_status(
+                context,
+                actor_id,
+                int(ticket_id),
+                status,
+                visibility
+            )
+
+        elif (
+            action.startswith("history_")
+            and admin_mode
+        ):
+
+            ticket_id, page = (
+                action[8:].split("_", 1)
+            )
+
+            await show_status_history(
+                context,
+                actor_id,
+                int(ticket_id),
+                int(page)
+            )
+
+    except PermissionError:
 
         clear_support_flow(context)
-
-        context.user_data[
-            "support_step"
-        ] = "admin_search"
 
         await render(
             context,
             actor_id,
-            (
-                "🔎 البحث عن طلب\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "أدخل رقم الطلب أو الرقم الجامعي "
-                "أو اسم الطالب."
-            ),
-            K(admin_back())
+            "⛔ لا تملك صلاحية الوصول.",
+            K(student_back())
         )
 
-    elif (
-        action.startswith("status_")
-        and admin_mode
-    ):
+    except ValueError:
 
-        ticket_id, status = (
-            action[7:].split("_", 1)
-        )
-
-        ticket_id = int(ticket_id)
-
-        ticket = await bg(
-            change_status,
-            actor_id,
-            ticket_id,
-            status
-        )
-
-        if ticket:
-
-            try:
-
-                await context.bot.send_message(
-                    chat_id=ticket["telegram_id"],
-                    text=(
-                        f"🎧 تحديث الطلب #{ticket_id}\n\n"
-
-                        f"الحالة: {STATUSES[status]}"
-                    ),
-                    reply_markup=K([
-                        [
-                            B(
-                                "📂 متابعة الطلب",
-                                callback_data=(
-                                    f"sup_open_{ticket_id}"
-                                )
-                            )
-                        ]
-                    ])
-                )
-
-            except TelegramError:
-                pass
-
-        await show_ticket(
+        await render(
             context,
             actor_id,
-            ticket_id,
-            0,
-            True
+            "⚠️ تعذر تنفيذ العملية المطلوبة.",
+            K(
+                admin_back()
+                if admin_mode
+                else student_back()
+            )
         )
 
     return True
 
 
 # ==========================================
-# SUPPORT TEXT AND MEDIA ROUTER
+# SUPPORT MESSAGE ROUTER
 # ==========================================
 
 async def handle_support_message(
@@ -2235,7 +3046,6 @@ async def handle_support_message(
         return False
 
     actor_id = update.effective_user.id
-
     message = update.message
 
     try:
@@ -2277,7 +3087,7 @@ async def handle_support_message(
                 actor_id
             )
 
-        # BUILD SUPPORT REQUEST
+        # CREATE SUPPORT REQUEST
 
         elif step == "compose":
 
@@ -2297,7 +3107,7 @@ async def handle_support_message(
             if len(messages) >= MAX_DRAFT_MESSAGES:
 
                 raise ValueError(
-                    "وصلت إلى الحد الأقصى للمرفقات والرسائل."
+                    "وصلت إلى الحد الأقصى للرسائل والمرفقات."
                 )
 
             total_size = sum(
@@ -2315,7 +3125,9 @@ async def handle_support_message(
                     "وصلت إلى الحد الأقصى للنص."
                 )
 
-            messages.append(content)
+            messages.append(
+                content
+            )
 
             await remove_input(
                 update,
@@ -2327,7 +3139,7 @@ async def handle_support_message(
                 actor_id
             )
 
-        # SEARCH SUPPORT TICKETS
+        # ADMIN SEARCH
 
         elif step == "admin_search":
 
@@ -2341,7 +3153,10 @@ async def handle_support_message(
 
             context.user_data[
                 "support_search"
-            ] = short(message.text, 100)
+            ] = short(
+                message.text,
+                100
+            )
 
             clear_support_flow(context)
 
@@ -2358,7 +3173,7 @@ async def handle_support_message(
                 True
             )
 
-        # SEND REPLY
+        # SUPPORT REPLY
 
         elif step in (
             "admin_reply",
@@ -2370,6 +3185,7 @@ async def handle_support_message(
             )
 
             if admin_mode:
+
                 require_admin(actor_id)
 
             ticket_id = context.user_data.get(
@@ -2377,6 +3193,9 @@ async def handle_support_message(
             )
 
             if not ticket_id:
+
+                clear_support_flow(context)
+
                 return True
 
             content = extract_content(
@@ -2398,22 +3217,24 @@ async def handle_support_message(
                 context
             )
 
-            if admin_mode:
+            notice = None
 
-                delivered = True
+            if admin_mode:
 
                 try:
 
-                    await context.bot.send_message(
-                        chat_id=ticket["telegram_id"],
-                        text=(
+                    await send_independent_message(
+                        context,
+                        ticket["telegram_id"],
+                        (
                             "🎧 لديك رد جديد من الدعم\n\n"
+
                             f"رقم الطلب: #{ticket_id}"
                         )
                     )
 
                     await send_content(
-                        context.bot,
+                        context,
                         ticket["telegram_id"],
                         content,
                         K([
@@ -2428,24 +3249,16 @@ async def handle_support_message(
                         ])
                     )
 
+                    notice = (
+                        "✅ تم حفظ الرد وإرساله."
+                    )
+
                 except TelegramError:
 
-                    delivered = False
-
-                if not delivered:
-
-                    try:
-
-                        await context.bot.send_message(
-                            chat_id=actor_id,
-                            text=(
-                                "⚠️ تم حفظ الرد في الطلب، "
-                                "لكن تعذر إرساله مباشرةً للطالب."
-                            )
-                        )
-
-                    except TelegramError:
-                        pass
+                    notice = (
+                        "⚠️ تم حفظ الرد، لكن تعذر "
+                        "إرساله مباشرة للطالب."
+                    )
 
             else:
 
@@ -2461,7 +3274,8 @@ async def handle_support_message(
                 actor_id,
                 ticket_id,
                 0,
-                admin_mode
+                admin_mode,
+                notice
             )
 
         return True
@@ -2488,6 +3302,32 @@ async def handle_support_message(
                 )
             ])
 
+        elif step in (
+            "admin_reply",
+            "student_reply"
+        ):
+
+            target = context.user_data.get(
+                "support_target"
+            )
+
+            if target:
+
+                prefix = (
+                    "asup"
+                    if step == "admin_reply"
+                    else "sup"
+                )
+
+                rows.append([
+                    B(
+                        "↩ العودة للطلب",
+                        callback_data=(
+                            f"{prefix}_open_{target}"
+                        )
+                    )
+                ])
+
         rows.extend(
             admin_back()
             if step.startswith("admin_")
@@ -2510,8 +3350,14 @@ async def handle_support_message(
         await render(
             context,
             actor_id,
-            "لا تملك صلاحية الوصول.",
+            "⛔ لا تملك صلاحية الوصول.",
             K(student_back())
         )
 
         return True
+
+
+# ==========================================
+# AZHAR PLUS 2.1
+# END OF SUPPORT ENGINE
+# ==========================================
