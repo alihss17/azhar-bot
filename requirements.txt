@@ -4,3 +4,4 @@ waitress==2.1.2
 requests==2.31.0
 cryptography==42.0.5
 psycopg2-binary==2.9.9
+beautifulsoup4==4.12.3
