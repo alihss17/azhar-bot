@@ -27,7 +27,6 @@ TIMEOUT = Config.MOODLE_TIMEOUT
 # ==========================================
 
 class MoodleError(Exception):
-
     def __init__(self, message="", *, code=None):
         super().__init__(message)
         self.code = code
@@ -53,14 +52,10 @@ def login_log(stage, status="OK"):
 
 
 def clean_text(value):
-
     if not value:
         return ""
 
-    soup = BeautifulSoup(
-        str(value),
-        "html.parser"
-    )
+    soup = BeautifulSoup(str(value), "html.parser")
 
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
@@ -68,19 +63,15 @@ def clean_text(value):
     return re.sub(
         r"\s+",
         " ",
-        html.unescape(
-            soup.get_text(" ", strip=True)
-        )
+        html.unescape(soup.get_text(" ", strip=True))
     ).strip()
 
 
 def safe_url(url):
-
     if not url or not isinstance(url, str):
         return False
 
     try:
-
         p = urlsplit(url)
 
         return (
@@ -97,7 +88,6 @@ def safe_url(url):
 
 
 def absolute_url(url):
-
     if not url:
         return ""
 
@@ -110,7 +100,6 @@ def absolute_url(url):
 
 
 def safe_int(value, default=0):
-
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -118,7 +107,6 @@ def safe_int(value, default=0):
 
 
 def stable_id(value):
-
     return int(
         hashlib.sha256(
             value.encode("utf-8")
@@ -128,7 +116,6 @@ def stable_id(value):
 
 
 def url_id(url):
-
     return safe_int(
         parse_qs(
             urlsplit(url).query
@@ -137,7 +124,6 @@ def url_id(url):
 
 
 def parse_date(value):
-
     value = clean_text(value)
 
     if not value:
@@ -147,13 +133,11 @@ def parse_date(value):
         return int(value)
 
     try:
-
         dt = datetime.fromisoformat(
             value.replace("Z", "+00:00")
         )
 
         if "T" in value or ":" in value:
-
             if dt.tzinfo is None:
                 dt = dt.replace(
                     tzinfo=Config.TIMEZONE
@@ -182,9 +166,7 @@ def parse_date(value):
     ]
 
     for fmt in formats:
-
         try:
-
             dt = datetime.strptime(
                 value, fmt
             ).replace(
@@ -200,7 +182,6 @@ def parse_date(value):
 
 
 def date_from_node(node):
-
     if node is None:
         return 0
 
@@ -213,13 +194,11 @@ def date_from_node(node):
     )
 
     for item in nodes:
-
         for attr in (
             "datetime",
             "data-timestamp",
             "data-time"
         ):
-
             result = parse_date(
                 item.get(attr, "")
             )
@@ -237,7 +216,6 @@ def date_from_node(node):
 # ==========================================
 
 def make_session(cookie_str=""):
-
     session = requests.Session()
 
     session.headers.update({
@@ -250,7 +228,6 @@ def make_session(cookie_str=""):
     })
 
     for part in str(cookie_str or "").split(";"):
-
         part = part.strip()
 
         if "=" not in part:
@@ -276,11 +253,9 @@ def make_session(cookie_str=""):
 
 
 def secure_request(session, method, url, **kwargs):
-
     url = absolute_url(url)
 
     if not url:
-
         raise MoodleError(
             "تم رفض رابط خارج منصة الجامعة.",
             code="UNSAFE_URL"
@@ -291,7 +266,6 @@ def secure_request(session, method, url, **kwargs):
     method = method.upper()
 
     try:
-
         for _ in range(10):
 
             response = session.request(
@@ -317,7 +291,6 @@ def secure_request(session, method, url, **kwargs):
                 response.close()
 
                 if not target or not safe_url(new_url):
-
                     raise MoodleError(
                         "تم رفض إعادة توجيه خارجية.",
                         code="EXTERNAL_REDIRECT"
@@ -327,20 +300,16 @@ def secure_request(session, method, url, **kwargs):
                     status in (301, 302)
                     and method == "POST"
                 ):
-
                     method = "GET"
-
                     kwargs.pop("data", None)
                     kwargs.pop("json", None)
 
                 kwargs.pop("params", None)
 
                 url = new_url
-
                 continue
 
             if status == 401:
-
                 response.close()
 
                 raise SessionExpiredError(
@@ -349,7 +318,6 @@ def secure_request(session, method, url, **kwargs):
                 )
 
             if status == 403:
-
                 response.close()
 
                 raise MoodleError(
@@ -358,7 +326,6 @@ def secure_request(session, method, url, **kwargs):
                 )
 
             if status == 429:
-
                 response.close()
 
                 raise MoodleError(
@@ -367,7 +334,6 @@ def secure_request(session, method, url, **kwargs):
                 )
 
             if status >= 400:
-
                 response.close()
 
                 raise MoodleError(
@@ -383,28 +349,24 @@ def secure_request(session, method, url, **kwargs):
         )
 
     except requests.exceptions.SSLError:
-
         raise MoodleError(
             "تعذر التحقق من الاتصال الآمن.",
             code="SSL_ERROR"
         ) from None
 
     except requests.Timeout:
-
         raise MoodleError(
-            "انتهت مهلة الاتصال بمنصة الجامعة.",
+            "انتهت مهلة الاتصال.",
             code="TIMEOUT"
         ) from None
 
     except requests.ConnectionError:
-
         raise MoodleError(
             "تعذر الاتصال بمنصة الجامعة.",
             code="CONNECTION_ERROR"
         ) from None
 
     except requests.RequestException:
-
         raise MoodleError(
             "حدث خطأ في الاتصال.",
             code="REQUEST_ERROR"
@@ -416,9 +378,7 @@ def secure_request(session, method, url, **kwargs):
 # ==========================================
 
 def find_login_form(soup):
-
     for form in soup.select("form"):
-
         if (
             form.select_one('input[name="username"]')
             and form.select_one('input[name="password"]')
@@ -429,7 +389,6 @@ def find_login_form(soup):
 
 
 def get_session_cookies(session):
-
     cookies = {}
 
     for cookie in session.cookies:
@@ -456,23 +415,45 @@ def get_session_cookies(session):
     return cookies
 
 
+def serialize_cookies(session):
+    cookies = get_session_cookies(session)
+
+    if not cookies:
+        raise MoodleError(
+            "لم يتم العثور على جلسة مودل.",
+            code="SESSION_COOKIE_MISSING"
+        )
+
+    return "; ".join(
+        f"{name}={value}"
+        for name, value in cookies.items()
+    )
+
+
+def is_authenticated(soup):
+    return bool(
+        soup.select_one(
+            'a[href*="/login/logout.php"]'
+        )
+        and not find_login_form(soup)
+    )
+
+
 def extract_config_user_id(page):
 
     for match in re.finditer(
         r"\bM\.cfg\s*=\s*",
         page
     ):
-
         try:
-
             config, _ = json.JSONDecoder().raw_decode(
                 page[match.end():].lstrip()
             )
 
             if isinstance(config, dict):
-
                 uid = safe_int(
                     config.get("userid")
+                    or config.get("userId")
                 )
 
                 if uid > 0:
@@ -483,7 +464,8 @@ def extract_config_user_id(page):
 
     match = re.search(
         r'\bM\.cfg\.userid\s*=\s*["\']?(\d+)',
-        page
+        page,
+        re.I
     )
 
     if match:
@@ -495,53 +477,314 @@ def extract_config_user_id(page):
 def extract_own_profile(soup, base_url):
 
     selectors = (
-        '.usermenu a[href*="/user/profile.php"], '
-        '[data-region="usermenu"] '
-        'a[href*="/user/profile.php"], '
-        '#user-menu a[href*="/user/profile.php"], '
-        '#user-action-menu '
-        'a[href*="/user/profile.php"], '
+        '.usermenu a[href], '
+        '[data-region="usermenu"] a[href], '
+        '#user-menu a[href], '
+        '#user-action-menu a[href], '
         'a[data-title="profile,moodle"]'
     )
 
     for anchor in soup.select(selectors):
 
+        href = anchor.get("href", "")
+
         url = urljoin(
             base_url,
-            anchor.get("href", "")
+            href
         )
 
         if not safe_url(url):
             continue
 
-        if urlsplit(url).path != "/user/profile.php":
+        if urlsplit(url).path not in (
+            "/user/profile.php",
+            "/user/view.php"
+        ):
             continue
 
-        return url, url_id(url)
+        uid = url_id(url)
+
+        if uid > 0:
+            return url, uid
 
     return "", 0
 
 
-def is_authenticated(soup):
+# ==========================================
+# VERIFIED USER ID FROM OWN PROFILE
+# ==========================================
 
-    return bool(
-        soup.select_one(
-            'a[href*="/login/logout.php"]'
-        )
-        and not find_login_form(soup)
+def read_own_edit_profile(session):
+
+    login_log(
+        "OWN_EDIT_PROFILE",
+        "START"
     )
+
+    # Read only. No profile changes are submitted.
+
+    with secure_request(
+        session,
+        "GET",
+        "/user/edit.php"
+    ) as response:
+
+        page = response.text
+        page_url = response.url
+
+    Moodle._check_session(
+        page,
+        page_url
+    )
+
+    if urlsplit(page_url).path != "/user/edit.php":
+        raise MoodleError(
+            "صفحة الحساب غير متاحة.",
+            code="USER_ID_NOT_FOUND"
+        )
+
+    soup = BeautifulSoup(
+        page,
+        "html.parser"
+    )
+
+    ids = set()
+
+    for form in soup.select("form"):
+
+        action = urljoin(
+            page_url,
+            form.get("action") or page_url
+        )
+
+        if not safe_url(action):
+            continue
+
+        if urlsplit(action).path != "/user/edit.php":
+            continue
+
+        field = form.select_one(
+            'input[type="hidden"][name="id"]'
+        )
+
+        if field:
+
+            uid = safe_int(
+                field.get("value")
+            )
+
+            if uid > 0:
+                ids.add(uid)
+
+    if not ids:
+        raise MoodleError(
+            "تعذر استخراج معرف الطالب.",
+            code="USER_ID_NOT_FOUND"
+        )
+
+    if len(ids) != 1:
+        raise MoodleError(
+            "تعذر مطابقة هوية الطالب.",
+            code="IDENTITY_MISMATCH"
+        )
+
+    uid = next(iter(ids))
+
+    login_log(
+        "OWN_EDIT_PROFILE",
+        "ID_FOUND"
+    )
+
+    return uid
 
 
 # ==========================================
-# MOODLE CLASS
+# RESOLVE AUTHENTICATED IDENTITY
+# ==========================================
+
+def resolve_identity(session, username=""):
+
+    login_log(
+        "VERIFY_DASHBOARD",
+        "START"
+    )
+
+    with secure_request(
+        session,
+        "GET",
+        "/my/"
+    ) as response:
+
+        dashboard = response.text
+        dashboard_url = response.url
+
+    Moodle._check_session(
+        dashboard,
+        dashboard_url
+    )
+
+    dashboard_soup = BeautifulSoup(
+        dashboard,
+        "html.parser"
+    )
+
+    login_log(
+        "VERIFY_DASHBOARD",
+        "OK"
+    )
+
+    # Access the current user's own profile
+    # without specifying another user's ID.
+
+    login_log(
+        "VERIFY_PROFILE",
+        "START"
+    )
+
+    with secure_request(
+        session,
+        "GET",
+        "/user/profile.php"
+    ) as response:
+
+        profile = response.text
+        profile_url = response.url
+
+    Moodle._check_session(
+        profile,
+        profile_url
+    )
+
+    if urlsplit(profile_url).path not in (
+        "/user/profile.php",
+        "/user/view.php"
+    ):
+        raise MoodleError(
+            "صفحة الحساب غير متاحة.",
+            code="USER_ID_NOT_FOUND"
+        )
+
+    profile_soup = BeautifulSoup(
+        profile,
+        "html.parser"
+    )
+
+    if not (
+        is_authenticated(dashboard_soup)
+        or is_authenticated(profile_soup)
+    ):
+        raise MoodleError(
+            "تعذر تأكيد جلسة الدخول.",
+            code="AUTH_NOT_VERIFIED"
+        )
+
+    ids = set()
+
+    # Method 1: Moodle page configuration
+
+    for page in (
+        dashboard,
+        profile
+    ):
+        uid = extract_config_user_id(page)
+
+        if uid > 0:
+            ids.add(uid)
+
+    # Method 2: Authenticated user menu
+
+    for soup, base in (
+        (dashboard_soup, dashboard_url),
+        (profile_soup, profile_url)
+    ):
+        _, uid = extract_own_profile(
+            soup,
+            base
+        )
+
+        if uid > 0:
+            ids.add(uid)
+
+    # Method 3: Own profile URL
+
+    uid = url_id(profile_url)
+
+    if uid > 0:
+        ids.add(uid)
+
+    # Reject conflicting identities.
+
+    if len(ids) > 1:
+        raise MoodleError(
+            "تعذر مطابقة هوية الطالب.",
+            code="IDENTITY_MISMATCH"
+        )
+
+    # Method 4: Read the user's own edit form.
+    # This fixes USER_ID_NOT_FOUND on Moodle
+    # pages that do not expose the ID in M.cfg.
+
+    if not ids:
+
+        login_log(
+            "IDENTITY",
+            "USING_EDIT_PROFILE"
+        )
+
+        uid = read_own_edit_profile(
+            session
+        )
+
+        ids.add(uid)
+
+    if len(ids) != 1:
+        raise MoodleError(
+            "تعذر التحقق من هوية الحساب.",
+            code="USER_ID_NOT_FOUND"
+        )
+
+    uid = next(iter(ids))
+
+    # Extract student name.
+
+    fullname = username
+
+    header = profile_soup.select_one(
+        ".page-header-headings h1, "
+        "#page-header h1, "
+        "header h1"
+    )
+
+    if header:
+        candidate = clean_text(
+            header.get_text(
+                " ",
+                strip=True
+            )
+        )
+
+        if candidate:
+            fullname = candidate[:250]
+
+    if not fullname:
+        fullname = "طالب"
+
+    login_log(
+        "VERIFY_PROFILE",
+        "ID_FOUND"
+    )
+
+    return uid, fullname
+
+
+# ==========================================
+# MAIN MOODLE CLASS
 # ==========================================
 
 class Moodle:
 
     def __init__(self, cookie):
-
         self.cookie = cookie
-
         self.session = make_session(cookie)
 
         self._sesskey = None
@@ -565,7 +808,6 @@ class Moodle:
     def _check_session(page, url=""):
 
         if "/login/index.php" in urlsplit(url).path:
-
             raise SessionExpiredError(
                 "انتهت جلسة مودل.",
                 code="LOGIN_REDIRECT"
@@ -577,7 +819,6 @@ class Moodle:
         )
 
         if find_login_form(soup):
-
             raise SessionExpiredError(
                 "انتهت جلسة مودل.",
                 code="LOGIN_FORM"
@@ -589,7 +830,6 @@ class Moodle:
         )
 
         if error:
-
             raise MoodleError(
                 "تعذر الوصول للمحتوى المطلوب.",
                 code="MOODLE_PAGE_ERROR"
@@ -613,7 +853,6 @@ class Moodle:
             return page
 
     def get_soup(self, path):
-
         return BeautifulSoup(
             self.get_page(path),
             "html.parser"
@@ -628,7 +867,6 @@ class Moodle:
         item = self._cache.get(key)
 
         if item:
-
             created, result = item
 
             if time.monotonic() - created < ttl:
@@ -650,7 +888,7 @@ class Moodle:
         self._cache.clear()
 
     # ======================================
-    # LOGIN - FIXED
+    # LOGIN - IDENTITY FIX
     # ======================================
 
     @staticmethod
@@ -659,20 +897,20 @@ class Moodle:
         stage = "VALIDATE_INPUT"
         payload = {}
 
-        username = str(username or "").strip()
+        username = str(
+            username or ""
+        ).strip()
 
         if not username or not password:
-
             raise MoodleError(
                 "بيانات الدخول غير مكتملة.",
                 code="EMPTY_CREDENTIALS"
             )
 
         try:
-
             with make_session() as session:
 
-                # Open login page
+                # STEP 1: Open login page.
 
                 stage = "OPEN_LOGIN_PAGE"
 
@@ -693,14 +931,13 @@ class Moodle:
 
                 login_log(stage)
 
-                # Find official login form
+                # STEP 2: Read login form.
 
                 stage = "FIND_LOGIN_FORM"
 
                 form = find_login_form(soup)
 
                 if form is None:
-
                     raise MoodleError(
                         "تعذر العثور على نموذج الدخول.",
                         code="FORM_NOT_FOUND"
@@ -712,7 +949,6 @@ class Moodle:
                 )
 
                 if not safe_url(action):
-
                     raise MoodleError(
                         "عنوان تسجيل الدخول غير صالح.",
                         code="UNSAFE_LOGIN_ACTION"
@@ -721,7 +957,6 @@ class Moodle:
                 if form.get(
                     "method", "get"
                 ).lower() != "post":
-
                     raise MoodleError(
                         "نموذج الدخول غير مدعوم.",
                         code="UNSUPPORTED_LOGIN_FORM"
@@ -729,7 +964,7 @@ class Moodle:
 
                 login_log(stage)
 
-                # Read hidden fields
+                # STEP 3: Extract hidden fields.
 
                 stage = "READ_LOGIN_TOKEN"
 
@@ -754,7 +989,7 @@ class Moodle:
                 payload["username"] = username
                 payload["password"] = password
 
-                # Submit login
+                # STEP 4: Submit login.
 
                 stage = "SUBMIT_LOGIN"
 
@@ -779,266 +1014,67 @@ class Moodle:
                         )
 
                         if find_login_form(result):
-
                             raise MoodleError(
                                 "لم يقبل مودل تسجيل الدخول.",
                                 code="LOGIN_FORM_RETURNED"
                             )
 
                 finally:
-
                     payload.clear()
                     password = None
 
                 login_log(stage)
 
-                # Verify dashboard
+                # STEP 5: Verify actual identity.
 
-                stage = "VERIFY_DASHBOARD"
+                stage = "VERIFY_IDENTITY"
 
-                with secure_request(
+                uid, fullname = resolve_identity(
                     session,
-                    "GET",
-                    "/my/"
-                ) as response:
-
-                    dashboard = response.text
-                    dashboard_url = response.url
-
-                Moodle._check_session(
-                    dashboard,
-                    dashboard_url
-                )
-
-                dashboard_soup = BeautifulSoup(
-                    dashboard,
-                    "html.parser"
+                    username
                 )
 
                 login_log(stage)
 
-                # Extract authenticated identity
-
-                stage = "EXTRACT_IDENTITY"
-
-                config_uid = extract_config_user_id(
-                    dashboard
-                )
-
-                profile_url, menu_uid = (
-                    extract_own_profile(
-                        dashboard_soup,
-                        dashboard_url
-                    )
-                )
-
-                if (
-                    config_uid > 0
-                    and menu_uid > 0
-                    and config_uid != menu_uid
-                ):
-
-                    raise MoodleError(
-                        "تعذر مطابقة هوية الطالب.",
-                        code="IDENTITY_MISMATCH"
-                    )
-
-                uid = config_uid or menu_uid
-
-                if not profile_url:
-
-                    profile_url = (
-                        MOODLE + "/user/profile.php"
-                    )
-
-                fullname = username
-
-                # Verify current user's profile
-
-                stage = "VERIFY_PROFILE"
-
-                with secure_request(
-                    session,
-                    "GET",
-                    profile_url
-                ) as response:
-
-                    profile = response.text
-                    final_profile_url = response.url
-
-                Moodle._check_session(
-                    profile,
-                    final_profile_url
-                )
-
-                profile_soup = BeautifulSoup(
-                    profile,
-                    "html.parser"
-                )
-
-                if not (
-                    is_authenticated(dashboard_soup)
-                    or is_authenticated(profile_soup)
-                ):
-
-                    raise MoodleError(
-                        "تعذر تأكيد جلسة الدخول.",
-                        code="AUTH_NOT_VERIFIED"
-                    )
-
-                profile_config_uid = (
-                    extract_config_user_id(profile)
-                )
-
-                profile_uid = 0
-
-                if (
-                    urlsplit(final_profile_url).path
-                    == "/user/profile.php"
-                ):
-
-                    profile_uid = url_id(
-                        final_profile_url
-                    )
-
-                identities = {
-                    value for value in (
-                        uid,
-                        profile_config_uid,
-                        profile_uid
-                    )
-                    if value > 0
-                }
-
-                if len(identities) > 1:
-
-                    raise MoodleError(
-                        "تعذر مطابقة هوية الحساب.",
-                        code="PROFILE_ID_MISMATCH"
-                    )
-
-                if identities:
-                    uid = next(iter(identities))
-
-                if uid <= 0:
-
-                    raise MoodleError(
-                        "تعذر التحقق من هوية الحساب.",
-                        code="USER_ID_NOT_FOUND"
-                    )
-
-                header = profile_soup.select_one(
-                    ".page-header-headings h1, "
-                    "#page-header h1, header h1"
-                )
-
-                if header:
-
-                    candidate = clean_text(
-                        header.get_text(
-                            " ",
-                            strip=True
-                        )
-                    )
-
-                    if candidate:
-                        fullname = candidate[:250]
-
-                login_log(stage)
-
-                # Save session, not password
+                # STEP 6: Extract session.
 
                 stage = "FINAL_SESSION"
 
-                cookies = get_session_cookies(
+                cookie_str = serialize_cookies(
                     session
                 )
 
-                if not cookies:
+                login_log(stage)
 
-                    raise MoodleError(
-                        "لم يتم العثور على جلسة مودل.",
-                        code="SESSION_COOKIE_MISSING"
-                    )
-
-                cookie_str = "; ".join(
-                    f"{name}={value}"
-                    for name, value in cookies.items()
-                )
-
-                # Verify restored session
+                # STEP 7: Verify restored session.
+                # The same identity resolver is used,
+                # including the own-profile fallback.
 
                 stage = "RESTORE_SESSION"
 
                 with make_session(cookie_str) as restored:
 
-                    with secure_request(
+                    restored_uid, _ = resolve_identity(
                         restored,
-                        "GET",
-                        "/my/"
-                    ) as response:
+                        username
+                    )
 
-                        Moodle._check_session(
-                            response.text,
-                            response.url
+                    if restored_uid != uid:
+                        raise MoodleError(
+                            "تعذر مطابقة الجلسة.",
+                            code="RESTORE_FAILED"
                         )
 
-                        restored_soup = BeautifulSoup(
-                            response.text,
-                            "html.parser"
-                        )
-
-                        restored_uid = (
-                            extract_config_user_id(
-                                response.text
-                            )
-                        )
-
-                        _, restored_menu_uid = (
-                            extract_own_profile(
-                                restored_soup,
-                                response.url
-                            )
-                        )
-
-                        restored_ids = {
-                            value for value in (
-                                restored_uid,
-                                restored_menu_uid
-                            )
-                            if value > 0
-                        }
-
-                        if (
-                            not is_authenticated(
-                                restored_soup
-                            )
-                            or restored_ids != {uid}
-                        ):
-
-                            raise MoodleError(
-                                "تعذر استعادة جلسة الطالب.",
-                                code="RESTORE_FAILED"
-                            )
-
-                    cookies = get_session_cookies(
+                    cookie_str = serialize_cookies(
                         restored
                     )
 
-                    if not cookies:
-
-                        raise MoodleError(
-                            "جلسة الطالب غير متاحة.",
-                            code="RESTORE_COOKIE_MISSING"
-                        )
-
-                    cookie_str = "; ".join(
-                        f"{name}={value}"
-                        for name, value in cookies.items()
-                    )
-
                 login_log(stage)
-                login_log("LOGIN", "SUCCESS")
+
+                login_log(
+                    "LOGIN",
+                    "SUCCESS"
+                )
 
                 return cookie_str, uid, fullname
 
@@ -1046,7 +1082,8 @@ class Moodle:
 
             login_log(
                 stage,
-                error.code or type(error).__name__
+                error.code
+                or type(error).__name__
             )
 
             raise
@@ -1089,7 +1126,6 @@ class Moodle:
         )
 
         if not match:
-
             raise MoodleError(
                 "تعذر تهيئة الاتصال الداخلي بمودل."
             )
@@ -1107,7 +1143,6 @@ class Moodle:
         }
 
         if function not in allowed_functions:
-
             raise MoodleError(
                 "عملية غير مسموح بها."
             )
@@ -1133,10 +1168,7 @@ class Moodle:
             }
         ) as response:
 
-            if "/login/" in urlsplit(
-                response.url
-            ).path:
-
+            if "/login/" in urlsplit(response.url).path:
                 raise SessionExpiredError(
                     "انتهت جلسة مودل."
                 )
@@ -1145,7 +1177,6 @@ class Moodle:
                 result = response.json()
 
             except ValueError:
-
                 self._check_session(
                     response.text,
                     response.url
@@ -1156,7 +1187,6 @@ class Moodle:
                 ) from None
 
         if not isinstance(result, list) or not result:
-
             raise MoodleError(
                 "رد غير متوقع من مودل."
             )
@@ -1164,7 +1194,6 @@ class Moodle:
         item = result[0]
 
         if not isinstance(item, dict):
-
             raise MoodleError(
                 "رد غير متوقع من مودل."
             )
@@ -1183,7 +1212,6 @@ class Moodle:
                     "notloggedin"
                 )
             ):
-
                 raise SessionExpiredError(
                     "انتهت جلسة مودل."
                 )
@@ -1193,7 +1221,6 @@ class Moodle:
             )
 
         if "data" not in item:
-
             raise MoodleError(
                 "بيانات مودل غير متاحة."
             )
@@ -1214,7 +1241,6 @@ class Moodle:
     def _load_courses(self):
 
         try:
-
             courses = {}
             offset = 0
 
@@ -1231,7 +1257,6 @@ class Moodle:
                 )
 
                 if not isinstance(data, dict):
-
                     raise MoodleError(
                         "بيانات المواد غير متاحة."
                     )
@@ -1239,14 +1264,15 @@ class Moodle:
                 rows = data.get("courses", [])
 
                 if not isinstance(rows, list):
-
                     raise MoodleError(
                         "قائمة المواد غير متاحة."
                     )
 
                 for course in rows:
 
-                    cid = safe_int(course.get("id"))
+                    cid = safe_int(
+                        course.get("id")
+                    )
 
                     if cid <= 1:
                         continue
@@ -1269,7 +1295,9 @@ class Moodle:
                     }
 
                 if len(rows) < 100:
-                    return list(courses.values())
+                    return list(
+                        courses.values()
+                    )
 
                 offset += len(rows)
 
@@ -1282,6 +1310,8 @@ class Moodle:
 
         except MoodleError:
             pass
+
+        # HTML fallback
 
         for path in (
             "/my/courses.php",
@@ -1318,10 +1348,7 @@ class Moodle:
                 cid = url_id(url)
 
                 name = clean_text(
-                    anchor.get_text(
-                        " ",
-                        strip=True
-                    )
+                    anchor.get_text(" ", strip=True)
                 )
 
                 if cid <= 1 or len(name) < 3:
@@ -1375,7 +1402,6 @@ class Moodle:
         course_id = int(course_id)
 
         if course_id <= 1:
-
             raise MoodleError(
                 "المادة غير صالحة."
             )
@@ -1395,7 +1421,6 @@ class Moodle:
             )
 
             if not isinstance(data, list):
-
                 raise MoodleError(
                     "محتوى غير متوقع."
                 )
@@ -1420,7 +1445,9 @@ class Moodle:
                     if not mod.get("uservisible", True):
                         continue
 
-                    url = absolute_url(mod.get("url"))
+                    url = absolute_url(
+                        mod.get("url")
+                    )
 
                     files = []
 
@@ -1453,7 +1480,9 @@ class Moodle:
 
                     first = files[0] if files else {}
 
-                    mid = safe_int(mod.get("id"))
+                    mid = safe_int(
+                        mod.get("id")
+                    )
 
                     if not mid:
                         continue
@@ -1515,7 +1544,9 @@ class Moodle:
         except MoodleError:
             pass
 
-        return self._content_from_html(course_id)
+        return self._content_from_html(
+            course_id
+        )
 
     def _content_from_html(self, course_id):
 
@@ -1523,10 +1554,11 @@ class Moodle:
             f"/course/view.php?id={course_id}"
         )
 
-        root = soup.select_one(".course-content")
+        root = soup.select_one(
+            ".course-content"
+        )
 
         if root is None:
-
             raise MoodleError(
                 "تعذر قراءة محتوى المادة."
             )
@@ -1615,7 +1647,7 @@ class Moodle:
         }]
 
     # ======================================
-    # ALL MODULES
+    # ALL COURSE MODULES
     # ======================================
 
     def get_modules(self, course_id):
@@ -1675,7 +1707,6 @@ class Moodle:
                     "تاريخ التسليم"
                 )
             ):
-
                 due_date = date_from_node(cells[1])
 
             if any(
@@ -1695,7 +1726,6 @@ class Moodle:
                         "لم يتم"
                     )
                 ):
-
                     status = "new"
 
                 elif any(
@@ -1705,7 +1735,6 @@ class Moodle:
                         "مسودة"
                     )
                 ):
-
                     status = "draft"
 
                 elif any(
@@ -1715,7 +1744,6 @@ class Moodle:
                         "تم التسليم"
                     )
                 ):
-
                     status = "submitted"
 
         return due_date, status
@@ -1854,7 +1882,9 @@ class Moodle:
                     date = date_from_node(node)
 
                     if not date:
-                        date = parse_date(match.group(2))
+                        date = parse_date(
+                            match.group(2)
+                        )
 
                     if any(
                         key in label
@@ -1864,11 +1894,9 @@ class Moodle:
                             "يفتح"
                         )
                     ):
-
                         quiz["timeopen"] = date
 
                     else:
-
                         quiz["timeclose"] = date
 
                 now = time.time()
@@ -1877,14 +1905,12 @@ class Moodle:
                     quiz["timeclose"]
                     and quiz["timeclose"] <= now
                 ):
-
                     quiz["status"] = "ended"
 
                 elif (
                     quiz["timeopen"]
                     and quiz["timeopen"] > now
                 ):
-
                     quiz["status"] = "not_started"
 
                 elif (
@@ -1893,7 +1919,6 @@ class Moodle:
                     and quiz["timeopen"]
                     <= now < quiz["timeclose"]
                 ):
-
                     quiz["status"] = "open"
 
             except SessionExpiredError:
@@ -1924,7 +1949,7 @@ class Moodle:
         return result
 
     # ======================================
-    # CALENDAR
+    # SMART CALENDAR
     # ======================================
 
     def events(self, uid=None):
@@ -1986,7 +2011,6 @@ class Moodle:
         )
 
         if limit <= 0:
-
             raise MoodleError(
                 "حد حجم الملف غير صالح."
             )
@@ -1995,7 +2019,6 @@ class Moodle:
             "resource",
             "folder"
         ):
-
             raise MoodleError(
                 "هذا المحتوى ليس ملفاً مباشراً."
             )
@@ -2020,10 +2043,7 @@ class Moodle:
                 timeout=(10, 60)
             ) as response:
 
-                if "/login/" in urlsplit(
-                    response.url
-                ).path:
-
+                if "/login/" in urlsplit(response.url).path:
                     raise SessionExpiredError(
                         "انتهت جلسة مودل."
                     )
@@ -2049,7 +2069,6 @@ class Moodle:
                 )
 
                 if size > limit:
-
                     raise FileTooLargeError(
                         "حجم الملف أكبر من الحد المسموح."
                     )
@@ -2066,7 +2085,6 @@ class Moodle:
                             continue
 
                         if len(data) + len(chunk) > limit:
-
                             raise FileTooLargeError(
                                 "حجم الملف أكبر من الحد المسموح."
                             )
@@ -2074,7 +2092,6 @@ class Moodle:
                         data.extend(chunk)
 
                 except requests.RequestException:
-
                     raise MoodleError(
                         "انقطع اتصال تنزيل الملف."
                     ) from None
@@ -2082,7 +2099,9 @@ class Moodle:
                 if not data:
                     continue
 
-                head = bytes(data[:256]).lstrip().lower()
+                head = bytes(
+                    data[:256]
+                ).lstrip().lower()
 
                 if head.startswith((
                     b"<html",
@@ -2093,9 +2112,8 @@ class Moodle:
                 filename = (
                     module.get("filename")
                     or unquote(
-                        urlsplit(
-                            response.url
-                        ).path.split("/")[-1]
+                        urlsplit(response.url)
+                        .path.split("/")[-1]
                     )
                     or "document"
                 )
@@ -2135,7 +2153,6 @@ class Moodle:
             "page",
             "book"
         ):
-
             raise MoodleError(
                 "هذا النوع يحتاج إلى معالجة مختلفة."
             )
@@ -2143,7 +2160,6 @@ class Moodle:
         url = module.get("url")
 
         if not safe_url(url):
-
             raise MoodleError(
                 "رابط المحتوى غير صالح."
             )
@@ -2158,7 +2174,6 @@ class Moodle:
         )
 
         if content is None:
-
             raise MoodleError(
                 "لم يتم العثور على نص المحاضرة."
             )
@@ -2167,7 +2182,6 @@ class Moodle:
             "script, style, nav, "
             "button, form, footer"
         ):
-
             node.decompose()
 
         text = content.get_text(
@@ -2182,7 +2196,6 @@ class Moodle:
         )
 
         if not text.strip():
-
             raise MoodleError(
                 "المحاضرة لا تحتوي على نص قابل للقراءة."
             )
