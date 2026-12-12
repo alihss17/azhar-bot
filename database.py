@@ -936,3 +936,270 @@ def init_unique_moodle_link():
         "Unique account linking initialized!",
         flush=True
     )
+    # ==========================================
+# AZHAR ACCOUNT CONTROL & SUPPORT
+# ==========================================
+
+def init_account_services():
+
+    with database() as cur:
+
+        cur.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS
+                university_number TEXT;
+
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS
+                telegram_username TEXT;
+
+            CREATE INDEX IF NOT EXISTS
+                users_university_number_idx
+            ON users (university_number);
+
+            CREATE INDEX IF NOT EXISTS
+                users_telegram_username_idx
+            ON users (LOWER(telegram_username));
+
+
+            CREATE TABLE IF NOT EXISTS
+            account_restrictions (
+
+                scope TEXT NOT NULL,
+
+                moodle_id BIGINT NOT NULL,
+
+                telegram_id BIGINT NOT NULL,
+
+                university_number TEXT,
+
+                reason TEXT DEFAULT '',
+
+                blocked_by BIGINT NOT NULL,
+
+                notify_user BOOLEAN DEFAULT TRUE,
+
+                created_at TIMESTAMPTZ
+                    DEFAULT NOW(),
+
+                expires_at TIMESTAMPTZ,
+
+                PRIMARY KEY (
+                    scope,
+                    moodle_id,
+                    telegram_id
+                ),
+
+                CHECK (
+                    (
+                        scope = 'moodle'
+                        AND telegram_id = 0
+                    )
+                    OR
+                    (
+                        scope = 'pair'
+                        AND telegram_id > 0
+                    )
+                )
+            );
+
+
+            CREATE OR REPLACE VIEW
+            active_account_restrictions AS
+
+            SELECT *
+
+            FROM account_restrictions
+
+            WHERE expires_at IS NULL
+
+            OR expires_at > NOW();
+
+
+            CREATE TABLE IF NOT EXISTS
+            account_restriction_history (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                scope TEXT NOT NULL,
+
+                moodle_id BIGINT NOT NULL,
+
+                telegram_id BIGINT NOT NULL,
+
+                admin_id BIGINT NOT NULL,
+
+                action TEXT NOT NULL,
+
+                reason TEXT DEFAULT '',
+
+                created_at TIMESTAMPTZ
+                    DEFAULT NOW(),
+
+                expires_at TIMESTAMPTZ
+            );
+
+
+            CREATE TABLE IF NOT EXISTS
+            support_tickets (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                telegram_id BIGINT NOT NULL,
+
+                telegram_username TEXT,
+
+                telegram_name TEXT,
+
+                moodle_id BIGINT,
+
+                student_name TEXT,
+
+                university_number TEXT,
+
+                claimed_university_number TEXT,
+
+                category TEXT NOT NULL,
+
+                status TEXT NOT NULL
+                    DEFAULT 'open',
+
+                assigned_admin BIGINT,
+
+                created_at TIMESTAMPTZ
+                    DEFAULT NOW(),
+
+                updated_at TIMESTAMPTZ
+                    DEFAULT NOW(),
+
+                closed_at TIMESTAMPTZ,
+
+                CHECK (
+                    status IN (
+                        'open',
+                        'processing',
+                        'waiting_student',
+                        'closed'
+                    )
+                )
+            );
+
+
+            CREATE TABLE IF NOT EXISTS
+            support_messages (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                ticket_id BIGINT NOT NULL
+                    REFERENCES support_tickets(id)
+                    ON DELETE CASCADE,
+
+                sender_id BIGINT NOT NULL,
+
+                sender_role TEXT NOT NULL,
+
+                message_type TEXT NOT NULL
+                    DEFAULT 'text',
+
+                body TEXT DEFAULT '',
+
+                file_id TEXT,
+
+                created_at TIMESTAMPTZ
+                    DEFAULT NOW(),
+
+                CHECK (
+                    sender_role IN (
+                        'student',
+                        'admin'
+                    )
+                )
+            );
+
+
+            CREATE INDEX IF NOT EXISTS
+                support_tickets_user_idx
+            ON support_tickets (
+                telegram_id,
+                created_at DESC
+            );
+
+
+            CREATE INDEX IF NOT EXISTS
+                support_tickets_status_idx
+            ON support_tickets (
+                status,
+                updated_at DESC
+            );
+
+
+            CREATE INDEX IF NOT EXISTS
+                support_messages_ticket_idx
+            ON support_messages (
+                ticket_id,
+                id
+            );
+        """)
+
+    print(
+        "Account services initialized!",
+        flush=True
+    )
+
+
+# ==========================================
+# CHECK UNIVERSITY ACCOUNT RESTRICTIONS
+# ==========================================
+
+def check_account_restriction(
+    cur,
+    telegram_id,
+    moodle_id
+):
+
+    cur.execute("""
+        SELECT *
+
+        FROM active_account_restrictions
+
+        WHERE moodle_id = %s
+
+        AND (
+            scope = 'moodle'
+
+            OR (
+                scope = 'pair'
+                AND telegram_id = %s
+            )
+        )
+
+        ORDER BY
+            CASE
+                WHEN scope = 'moodle'
+                THEN 0
+                ELSE 1
+            END
+
+        LIMIT 1
+    """, (
+        moodle_id,
+        telegram_id
+    ))
+
+    row = cur.fetchone()
+
+    return dict(row) if row else None
+
+
+def get_account_restriction(
+    telegram_id,
+    moodle_id
+):
+
+    with database() as cur:
+
+        return check_account_restriction(
+            cur,
+            telegram_id,
+            moodle_id
+        )
