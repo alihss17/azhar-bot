@@ -4,33 +4,28 @@ import logging
 import weakref
 
 from collections import OrderedDict
-
-from telegram.error import (
-    BadRequest,
-    Forbidden,
-    TelegramError
-)
+from telegram.error import BadRequest, TelegramError
 
 from database import database
 from keyboards import back_menu
 
 
 # ==========================================
-# AZHAR PLUS
+# AZHAR PLUS 2.1
 # SMART BOTTOM INTERFACE
 # ==========================================
 
 logger = logging.getLogger(__name__)
 
 _locks = weakref.WeakValueDictionary()
-
 _screens = OrderedDict()
 
 MAX_SCREENS = 1000
+MAX_TEXT_LENGTH = 4096
 
 
 # ==========================================
-# DATABASE INITIALIZATION
+# DATABASE
 # ==========================================
 
 def init_interface():
@@ -48,16 +43,21 @@ def init_interface():
             ADD COLUMN IF NOT EXISTS
                 last_external_id BIGINT
                 NOT NULL DEFAULT 0;
+
+            ALTER TABLE ui_messages
+            ADD COLUMN IF NOT EXISTS
+                needs_reposition BOOLEAN
+                NOT NULL DEFAULT FALSE;
         """)
 
     print(
-        "Azhar Smart Interface initialized!",
+        "Azhar Plus 2.1 Smart Interface initialized!",
         flush=True
     )
 
 
 # ==========================================
-# USER LOCK
+# USER LOCKS
 # ==========================================
 
 def get_ui_lock(tg_id):
@@ -69,7 +69,6 @@ def get_ui_lock(tg_id):
     if lock is None:
 
         lock = asyncio.Lock()
-
         _locks[tg_id] = lock
 
     return lock
@@ -86,10 +85,11 @@ def get_main_state(tg_id):
         cur.execute("""
             SELECT
                 message_id,
-                last_external_id
+                last_external_id,
+                needs_reposition
             FROM ui_messages
             WHERE telegram_id = %s
-        """, (tg_id,))
+        """, (int(tg_id),))
 
         row = cur.fetchone()
 
@@ -100,10 +100,7 @@ def get_main_message(tg_id):
 
     state = get_main_state(tg_id)
 
-    return (
-        state["message_id"]
-        if state else None
-    )
+    return state["message_id"] if state else None
 
 
 def save_main_message(tg_id, message_id):
@@ -114,19 +111,17 @@ def save_main_message(tg_id, message_id):
             INSERT INTO ui_messages (
                 telegram_id,
                 message_id,
-                updated_at
+                updated_at,
+                needs_reposition
             )
 
-            VALUES (%s, %s, %s)
+            VALUES (%s, %s, %s, FALSE)
 
             ON CONFLICT (telegram_id)
-
             DO UPDATE SET
-
                 message_id = EXCLUDED.message_id,
-
-                updated_at = EXCLUDED.updated_at
-
+                updated_at = EXCLUDED.updated_at,
+                needs_reposition = FALSE
         """, (
             int(tg_id),
             int(message_id),
@@ -141,23 +136,37 @@ def forget_main_message(tg_id):
         cur.execute("""
             DELETE FROM ui_messages
             WHERE telegram_id = %s
-        """, (tg_id,))
+        """, (int(tg_id),))
 
 
-def save_external_message(tg_id, message_id):
+def save_external_message(
+    tg_id,
+    message_id,
+    force=False
+):
 
     with database() as cur:
 
         cur.execute("""
             UPDATE ui_messages
 
-            SET last_external_id = GREATEST(
-                last_external_id,
-                %s
-            )
+            SET
+                last_external_id = GREATEST(
+                    last_external_id,
+                    %s
+                ),
+
+                needs_reposition = (
+                    needs_reposition
+                    OR %s
+                    OR %s > message_id
+                )
 
             WHERE telegram_id = %s
+
         """, (
+            int(message_id),
+            bool(force),
             int(message_id),
             int(tg_id)
         ))
@@ -178,7 +187,7 @@ def remember_screen(
     tg_id = int(tg_id)
 
     _screens[tg_id] = {
-        "message_id": message_id,
+        "message_id": int(message_id),
         "text": text,
         "keyboard": keyboard,
         "parse_mode": parse_mode
@@ -193,10 +202,27 @@ def remember_screen(
 
 def forget_screen(tg_id):
 
-    _screens.pop(
-        int(tg_id),
-        None
-    )
+    _screens.pop(int(tg_id), None)
+
+
+def normalize_text(text):
+
+    text = str(text or "").strip()
+
+    if not text:
+        text = "🎓 AZHAR PLUS"
+
+    length = len(
+        text.encode("utf-16-le")
+    ) // 2
+
+    if length > MAX_TEXT_LENGTH:
+
+        raise ValueError(
+            "UI message exceeds Telegram limit"
+        )
+
+    return text
 
 
 # ==========================================
@@ -215,8 +241,8 @@ async def safe_delete(
     try:
 
         await context.bot.delete_message(
-            chat_id=chat_id,
-            message_id=message_id
+            chat_id=int(chat_id),
+            message_id=int(message_id)
         )
 
         return True
@@ -233,7 +259,7 @@ async def remove_old_menu(
 ):
 
     if not message_id:
-        return
+        return False
 
     deleted = await safe_delete(
         context,
@@ -242,25 +268,28 @@ async def remove_old_menu(
     )
 
     if deleted:
-        return
+        return True
 
-    # If Telegram does not allow deletion,
-    # disable buttons on the obsolete menu.
+    # If Telegram refuses deletion,
+    # disable the old menu buttons instead.
 
     try:
 
         await context.bot.edit_message_reply_markup(
-            chat_id=tg_id,
-            message_id=message_id,
+            chat_id=int(tg_id),
+            message_id=int(message_id),
             reply_markup=None
         )
 
     except TelegramError:
+
         pass
+
+    return False
 
 
 # ==========================================
-# TRACK NEW MESSAGES
+# TRACK EXTERNAL MESSAGES
 # ==========================================
 
 async def mark_new_message(
@@ -273,14 +302,13 @@ async def mark_new_message(
 
     tg_id = int(tg_id)
 
-    lock = get_ui_lock(tg_id)
-
-    async with lock:
+    async with get_ui_lock(tg_id):
 
         await asyncio.to_thread(
             save_external_message,
             tg_id,
-            message_id
+            message_id,
+            True
         )
 
 
@@ -291,14 +319,12 @@ async def mark_new_message(
 async def delete_input(update, context):
 
     message = update.message
+    chat = update.effective_chat
 
-    if not message:
+    if not message or not chat:
         return False
 
-    if not update.effective_chat:
-        return False
-
-    if update.effective_chat.type != "private":
+    if chat.type != "private":
         return False
 
     deleted = await safe_delete(
@@ -317,7 +343,7 @@ async def delete_input(update, context):
     except Exception as error:
 
         logger.warning(
-            "UI tracking: %s",
+            "UI input tracking: %s",
             type(error).__name__
         )
 
@@ -337,6 +363,9 @@ async def _render_locked(
     new=False
 ):
 
+    tg_id = int(tg_id)
+    text = normalize_text(text)
+
     state = await asyncio.to_thread(
         get_main_state,
         tg_id
@@ -352,15 +381,21 @@ async def _render_locked(
         if state else 0
     )
 
-    # A newer message exists below the menu.
+    needs_reposition = bool(
+        state
+        and state.get("needs_reposition")
+    )
 
     move_to_bottom = bool(
         old_id
-        and external_id > old_id
+        and (
+            external_id > old_id
+            or needs_reposition
+        )
     )
 
     # ======================================
-    # EDIT CURRENT MENU
+    # EDIT THE CURRENT MENU
     # ======================================
 
     if (
@@ -422,7 +457,7 @@ async def _render_locked(
                 raise
 
     # ======================================
-    # SEND NEW MENU AT THE BOTTOM
+    # CREATE NEW MENU AT THE BOTTOM
     # ======================================
 
     message = await context.bot.send_message(
@@ -433,12 +468,14 @@ async def _render_locked(
         disable_web_page_preview=True
     )
 
+    new_id = message.message_id
+
     try:
 
         await asyncio.to_thread(
             save_main_message,
             tg_id,
-            message.message_id
+            new_id
         )
 
     except Exception:
@@ -446,23 +483,24 @@ async def _render_locked(
         await remove_old_menu(
             context,
             tg_id,
-            message.message_id
+            new_id
         )
 
         raise
 
     remember_screen(
         tg_id,
-        message.message_id,
+        new_id,
         text,
         keyboard,
         parse_mode
     )
 
-    # Delete the obsolete menu only after
-    # the new menu was successfully saved.
+    # Only remove the old UI message.
+    # Never delete support notifications,
+    # documents or independent messages.
 
-    if old_id and old_id != message.message_id:
+    if old_id and old_id != new_id:
 
         await remove_old_menu(
             context,
@@ -470,11 +508,11 @@ async def _render_locked(
             old_id
         )
 
-    return message.message_id
+    return new_id
 
 
 # ==========================================
-# MAIN RENDER ENGINE
+# MAIN RENDER
 # ==========================================
 
 async def render(
@@ -488,23 +526,7 @@ async def render(
 
     tg_id = int(tg_id)
 
-    text = str(text or "").strip()
-
-    if not text:
-
-        text = "AZHAR PLUS"
-
-    if len(
-        text.encode("utf-16-le")
-    ) // 2 > 4096:
-
-        raise ValueError(
-            "UI message is too long"
-        )
-
-    lock = get_ui_lock(tg_id)
-
-    async with lock:
+    async with get_ui_lock(tg_id):
 
         return await _render_locked(
             context,
@@ -515,10 +537,6 @@ async def render(
             new
         )
 
-
-# ==========================================
-# FORCE NEW MENU
-# ==========================================
 
 async def render_new(
     context,
@@ -556,17 +574,40 @@ async def show(
     if query.message.chat.type != "private":
         return None
 
-    return await render(
-        context=context,
-        tg_id=query.from_user.id,
-        text=text,
-        keyboard=keyboard,
-        parse_mode=parse_mode
-    )
+    tg_id = query.from_user.id
+
+    async with get_ui_lock(tg_id):
+
+        current_id = await asyncio.to_thread(
+            get_main_message,
+            tg_id
+        )
+
+        external = (
+            current_id != query.message.message_id
+        )
+
+        if external:
+
+            await asyncio.to_thread(
+                save_external_message,
+                tg_id,
+                query.message.message_id,
+                True
+            )
+
+        return await _render_locked(
+            context,
+            tg_id,
+            text,
+            keyboard,
+            parse_mode,
+            new=external
+        )
 
 
 # ==========================================
-# CHECK MAIN MESSAGE
+# VERIFY CURRENT MENU
 # ==========================================
 
 async def is_main_message(query):
@@ -680,14 +721,19 @@ async def reset_interface(
 
     tg_id = int(tg_id)
 
-    lock = get_ui_lock(tg_id)
-
-    async with lock:
+    async with get_ui_lock(tg_id):
 
         message_id = await asyncio.to_thread(
             get_main_message,
             tg_id
         )
+
+        await asyncio.to_thread(
+            forget_main_message,
+            tg_id
+        )
+
+        forget_screen(tg_id)
 
         if message_id:
 
@@ -697,16 +743,9 @@ async def reset_interface(
                 message_id
             )
 
-        await asyncio.to_thread(
-            forget_main_message,
-            tg_id
-        )
-
-        forget_screen(tg_id)
-
 
 # ==========================================
-# MOVE CURRENT MENU TO BOTTOM
+# AUTOMATIC BOTTOM REFRESH
 # ==========================================
 
 async def _refresh_locked(
@@ -715,10 +754,13 @@ async def _refresh_locked(
     message_id
 ):
 
+    tg_id = int(tg_id)
+
     await asyncio.to_thread(
         save_external_message,
         tg_id,
-        message_id
+        message_id,
+        False
     )
 
     state = await asyncio.to_thread(
@@ -726,22 +768,40 @@ async def _refresh_locked(
         tg_id
     )
 
-    screen = _screens.get(tg_id)
-
-    if not state or not screen:
-
+    if not state:
         return None
+
+    current_id = state["message_id"]
 
     if (
-        screen["message_id"]
-        != state["message_id"]
+        message_id <= current_id
+        and not state.get("needs_reposition")
+        and state["last_external_id"] <= current_id
     ):
 
-        return None
+        return current_id
 
-    if message_id <= state["message_id"]:
+    screen = _screens.get(tg_id)
 
-        return state["message_id"]
+    # After a restart, the previous screen
+    # may not exist in memory.
+
+    if (
+        screen is None
+        or screen["message_id"] != current_id
+    ):
+
+        return await _render_locked(
+            context,
+            tg_id,
+            (
+                "🎓 AZHAR PLUS\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                "اضغط للعودة إلى القائمة الرئيسية."
+            ),
+            back_menu(),
+            new=True
+        )
 
     return await _render_locked(
         context,
@@ -761,9 +821,7 @@ async def refresh_after_message(
 
     tg_id = int(tg_id)
 
-    lock = get_ui_lock(tg_id)
-
-    async with lock:
+    async with get_ui_lock(tg_id):
 
         return await _refresh_locked(
             context,
@@ -773,76 +831,43 @@ async def refresh_after_message(
 
 
 # ==========================================
-# INDEPENDENT MESSAGES
-# Notifications / Announcements
+# GENERIC INDEPENDENT MESSAGES
 # ==========================================
 
-async def send_independent_message(
+async def send_independent(
     context,
     tg_id,
-    text,
-    keyboard=None,
-    parse_mode=None
-):
-
-    tg_id = int(tg_id)
-
-    lock = get_ui_lock(tg_id)
-
-    async with lock:
-
-        message = await context.bot.send_message(
-            chat_id=tg_id,
-            text=text,
-            reply_markup=keyboard,
-            parse_mode=parse_mode,
-            disable_web_page_preview=True
-        )
-
-        try:
-
-            await _refresh_locked(
-                context,
-                tg_id,
-                message.message_id
-            )
-
-        except Exception as error:
-
-            logger.warning(
-                "UI refresh: %s",
-                type(error).__name__
-            )
-
-        return message
-
-
-# ==========================================
-# INDEPENDENT DOCUMENTS
-# ==========================================
-
-async def send_independent_document(
-    context,
-    tg_id,
-    document,
-    caption=None,
-    keyboard=None,
-    parse_mode=None,
+    method,
     **kwargs
 ):
 
     tg_id = int(tg_id)
 
-    lock = get_ui_lock(tg_id)
+    allowed_methods = {
+        "send_message",
+        "send_document",
+        "send_photo",
+        "send_video",
+        "send_audio",
+        "send_voice",
+        "send_animation",
+        "send_sticker"
+    }
 
-    async with lock:
+    if method not in allowed_methods:
 
-        message = await context.bot.send_document(
+        raise ValueError(
+            "Unsupported independent message type"
+        )
+
+    kwargs.pop("chat_id", None)
+
+    sender = getattr(context.bot, method)
+
+    async with get_ui_lock(tg_id):
+
+        message = await sender(
             chat_id=tg_id,
-            document=document,
-            caption=caption,
-            reply_markup=keyboard,
-            parse_mode=parse_mode,
             **kwargs
         )
 
@@ -857,7 +882,7 @@ async def send_independent_document(
         except Exception as error:
 
             logger.warning(
-                "UI document refresh: %s",
+                "Independent message refresh: %s",
                 type(error).__name__
             )
 
@@ -865,5 +890,191 @@ async def send_independent_document(
 
 
 # ==========================================
+# TEXT MESSAGES
+# ==========================================
+
+async def send_independent_message(
+    context,
+    tg_id,
+    text,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    kwargs.setdefault(
+        "disable_web_page_preview",
+        True
+    )
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_message",
+        text=text,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# DOCUMENTS
+# ==========================================
+
+async def send_independent_document(
+    context,
+    tg_id,
+    document,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_document",
+        document=document,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# PHOTOS
+# ==========================================
+
+async def send_independent_photo(
+    context,
+    tg_id,
+    photo,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_photo",
+        photo=photo,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# VIDEOS
+# ==========================================
+
+async def send_independent_video(
+    context,
+    tg_id,
+    video,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_video",
+        video=video,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# AUDIO
+# ==========================================
+
+async def send_independent_audio(
+    context,
+    tg_id,
+    audio,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_audio",
+        audio=audio,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# VOICE MESSAGES
+# ==========================================
+
+async def send_independent_voice(
+    context,
+    tg_id,
+    voice,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_voice",
+        voice=voice,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# ANIMATIONS
+# ==========================================
+
+async def send_independent_animation(
+    context,
+    tg_id,
+    animation,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    return await send_independent(
+        context,
+        tg_id,
+        "send_animation",
+        animation=animation,
+        caption=caption,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        **kwargs
+    )
+
+
+# ==========================================
+# AZHAR PLUS 2.1
 # END OF SMART INTERFACE
 # ==========================================
