@@ -904,3 +904,35 @@ def get_student_stats(tg_id):
         "quiz_accuracy": accuracy,
         "pending_tasks": pending_tasks
       }
+    # ==========================================
+# UNIQUE UNIVERSITY ACCOUNT LINK
+# ==========================================
+
+def init_unique_moodle_link():
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT moodle_id
+            FROM users
+            GROUP BY moodle_id
+            HAVING COUNT(*) > 1
+            LIMIT 1
+        """)
+
+        if cur.fetchone():
+
+            raise RuntimeError(
+                "Duplicate Moodle accounts detected"
+            )
+
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                users_moodle_id_unique
+            ON users (moodle_id)
+        """)
+
+    print(
+        "Unique account linking initialized!",
+        flush=True
+    )
