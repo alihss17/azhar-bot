@@ -281,22 +281,21 @@ def classify_module(module):
 # ==========================================
 
 def is_current_user(tg_id, moodle_id):
-
     with database() as cur:
-
         cur.execute("""
             SELECT 1
-            FROM users
+            FROM users u
+            WHERE u.telegram_id = %s
+            AND u.moodle_id = %s
+            AND u.notifications = 1
+            AND NOT EXISTS (
+                SELECT 1
+                FROM active_admin_blocks b
+                WHERE b.telegram_id = u.telegram_id
+            )
+        """, (tg_id, moodle_id))
 
-            WHERE telegram_id = %s
-            AND moodle_id = %s
-            AND notifications = 1
-        """, (
-            tg_id,
-            moodle_id
-        ))
-
-        return cur.fetchone() is not None
+        return cur.fetchone() is not None 
 
 
 # ==========================================
