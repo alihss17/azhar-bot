@@ -1205,6 +1205,7 @@ def get_account_restriction(
         )
         _original_init_database = init_database
 
-def init_database():
-    _original_init_database()
-    init_account_services()
+
+     def init_database():
+       _original_init_database()
+       init_account_services()
