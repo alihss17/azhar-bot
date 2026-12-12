@@ -54,6 +54,7 @@ from moodle import (
 
 # ==========================================
 # AZHAR PLUS
+# VERSION 2.0.4
 # ==========================================
 
 logging.basicConfig(level=logging.WARNING)
@@ -69,11 +70,15 @@ for name in (
 
 logger = logging.getLogger(__name__)
 
-VERSION = "2.0.3"
-PAGE_SIZE = 6
-CACHE_TTL = 300
+VERSION = "2.0.4"
+
+PAGE_SIZE = Config.PAGE_SIZE
+CACHE_TTL = Config.CACHE_TTL
 MAX_CACHE_ENTRIES = 24
-MAX_CONCURRENT_UPDATES = 8
+
+MAX_CONCURRENT_UPDATES = (
+    Config.MAX_CONCURRENT_UPDATES
+)
 
 READY = False
 
@@ -198,6 +203,9 @@ async def report_error(source, error):
 
 async def answer(query, text=None, alert=False):
 
+    if not query:
+        return
+
     try:
 
         await query.answer(
@@ -222,6 +230,29 @@ async def delete_input_safely(update, context):
         pass
 
 
+async def track_message(update):
+
+    if not private(update):
+        return
+
+    if not update.message:
+        return
+
+    try:
+
+        await ui.mark_new_message(
+            update.effective_user.id,
+            update.message.message_id
+        )
+
+    except Exception as error:
+
+        await report_error(
+            "interface_tracking",
+            error
+        )
+
+
 def safe_moodle_url(url):
 
     try:
@@ -237,6 +268,7 @@ def safe_moodle_url(url):
             and parsed.port in (None, 443)
             and "\\" not in str(url)
         ):
+
             return str(url)
 
     except ValueError:
@@ -246,7 +278,7 @@ def safe_moodle_url(url):
 
 
 # ==========================================
-# NEW MESSAGE SYSTEM
+# SMART MESSAGE SYSTEM
 # ==========================================
 
 async def send_new_screen(
@@ -256,19 +288,12 @@ async def send_new_screen(
     keyboard
 ):
 
-    message = await context.bot.send_message(
-        chat_id=tg_id,
-        text=text,
-        reply_markup=keyboard
-    )
-
-    await bg(
-        ui.save_main_message,
+    return await ui.render_new(
+        context,
         tg_id,
-        message.message_id
+        text,
+        keyboard
     )
-
-    return message
 
 
 async def show_screen(
@@ -390,6 +415,7 @@ def cache_read(context, user, key):
 def cache_write(context, user, key, data):
 
     cache = get_cache(context)
+
     now = time.monotonic()
 
     for old_key in list(cache):
@@ -426,7 +452,9 @@ async def cached_load(
     if not force:
 
         result = cache_read(
-            context, user, key
+            context,
+            user,
+            key
         )
 
         if result is not None:
@@ -439,11 +467,15 @@ async def cached_load(
     )
 
     result = await bg(
-        loader, *args
+        loader,
+        *args
     )
 
     cache_write(
-        context, user, key, result
+        context,
+        user,
+        key,
+        result
     )
 
     return result
@@ -453,27 +485,44 @@ async def cached_load(
 # CLEAR ACTIVE OPERATIONS
 # ==========================================
 
-async def clear_flow(context, tg_id, keep=None):
+async def clear_flow(
+    context,
+    tg_id,
+    keep=None
+):
 
     if keep != "broadcast":
 
         await broadcast.clear_broadcast_draft(
-            context, tg_id
+            context,
+            tg_id
         )
 
     if keep != "moderation":
 
-        context.user_data.pop("mod_step", None)
-        context.user_data.pop("mod_draft", None)
+        context.user_data.pop(
+            "mod_step", None
+        )
+
+        context.user_data.pop(
+            "mod_draft", None
+        )
 
     if keep != "admin":
 
-        context.user_data.pop("admin_step", None)
-        context.user_data.pop("admin_draft", None)
+        context.user_data.pop(
+            "admin_step", None
+        )
+
+        context.user_data.pop(
+            "admin_draft", None
+        )
 
     if keep != "study":
 
-        context.user_data.pop("study_step", None)
+        context.user_data.pop(
+            "study_step", None
+        )
 
     if keep != "support":
 
@@ -493,7 +542,9 @@ async def clear_flow(context, tg_id, keep=None):
             "link_started"
         ):
 
-            context.user_data.pop(key, None)
+            context.user_data.pop(
+                key, None
+            )
 
 
 # ==========================================
@@ -507,7 +558,10 @@ async def show_restricted_access(
     new=False
 ):
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
     rows = []
 
@@ -549,7 +603,10 @@ async def show_restricted_access(
                 )
             ],
             [
-                button("🔓 فك الربط", "unlink")
+                button(
+                    "🔓 فك الربط",
+                    "unlink"
+                )
             ]
         ])
 
@@ -567,7 +624,10 @@ async def show_restricted_access(
     rows.extend([
         support_button(),
         [
-            button("🔄 تحديث الحالة", "home")
+            button(
+                "🔄 تحديث الحالة",
+                "home"
+            )
         ]
     ])
 
@@ -580,7 +640,10 @@ async def show_restricted_access(
     )
 
 
-async def access_allowed(update, context):
+async def access_allowed(
+    update,
+    context
+):
 
     tg_id = update.effective_user.id
 
@@ -592,9 +655,9 @@ async def access_allowed(update, context):
     if allowed:
         return True
 
-    if update.callback_query:
-
-        await answer(update.callback_query)
+    await answer(
+        update.callback_query
+    )
 
     await show_restricted_access(
         context,
@@ -614,7 +677,8 @@ def build_home(user, tg_id):
     if user:
 
         fullname = short(
-            user.get("fullname"), 150
+            user.get("fullname"),
+            150
         )
 
         first_name = (
@@ -630,20 +694,44 @@ def build_home(user, tg_id):
 
         rows = [
             [
-                button("📚 موادي", "courses"),
-                button("📝 واجباتي", "assign")
+                button(
+                    "📚 موادي",
+                    "courses"
+                ),
+                button(
+                    "📝 واجباتي",
+                    "assign"
+                )
             ],
             [
-                button("📋 اختباراتي", "quizzes"),
-                button("📅 التقويم", "calendar")
+                button(
+                    "📋 اختباراتي",
+                    "quizzes"
+                ),
+                button(
+                    "📅 التقويم",
+                    "calendar"
+                )
             ],
             [
-                button("📊 تقدمي الدراسي", "study"),
-                button("⏱ جلسات التركيز", "focus")
+                button(
+                    "📊 تقدمي الدراسي",
+                    "study"
+                ),
+                button(
+                    "⏱ جلسات التركيز",
+                    "focus"
+                )
             ],
             [
-                button("🔔 الإشعارات", "settings"),
-                button("👤 حسابي", "account")
+                button(
+                    "🔔 الإشعارات",
+                    "settings"
+                ),
+                button(
+                    "👤 حسابي",
+                    "account"
+                )
             ],
             support_button()
         ]
@@ -659,26 +747,42 @@ def build_home(user, tg_id):
 
         rows = [
             [
-                button("🔗 ربط حسابي", "link")
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
+                )
             ],
             support_button(),
             [
-                button("❓ المساعدة", "help")
+                button(
+                    "❓ المساعدة",
+                    "help"
+                )
             ]
         ]
 
     if kb.is_admin(tg_id):
 
         rows.append([
-            button("🛡 مركز التحكم", "admin")
+            button(
+                "🛡 مركز التحكم",
+                "admin"
+            )
         ])
 
     return text, markup(rows)
 
 
-async def show_home(context, tg_id, new=False):
+async def show_home(
+    context,
+    tg_id,
+    new=False
+):
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
     user = await bg(
         support.get_identity,
@@ -686,7 +790,8 @@ async def show_home(context, tg_id, new=False):
     )
 
     text, keyboard = build_home(
-        user, tg_id
+        user,
+        tg_id
     )
 
     await show_screen(
@@ -699,17 +804,23 @@ async def show_home(context, tg_id, new=False):
 
 
 # ==========================================
-# START COMMAND - FIXED
+# START COMMAND
 # ==========================================
 
 @serialized
-async def start_command(update, context):
+async def start_command(
+    update,
+    context
+):
 
     if not private(update):
         return
 
     user = update.effective_user
+
     tg_id = user.id
+
+    await track_message(update)
 
     try:
 
@@ -729,9 +840,6 @@ async def start_command(update, context):
 
             return
 
-        # Always send a completely new menu.
-        # Do not delete the /start command.
-
         await show_home(
             context,
             tg_id,
@@ -741,7 +849,8 @@ async def start_command(update, context):
     except Exception as error:
 
         await report_error(
-            "interface", error
+            "start",
+            error
         )
 
         try:
@@ -749,7 +858,7 @@ async def start_command(update, context):
             await context.bot.send_message(
                 chat_id=tg_id,
                 text=(
-                    "تعذر فتح القائمة حالياً.\n\n"
+                    "⚠️ تعذر فتح القائمة.\n\n"
                     "حاول إرسال /start مجدداً."
                 )
             )
@@ -758,9 +867,6 @@ async def start_command(update, context):
             pass
 
         return
-
-    # Updating activity must not prevent
-    # the main menu from being displayed.
 
     try:
 
@@ -778,21 +884,34 @@ async def start_command(update, context):
     except Exception as error:
 
         await report_error(
-            "database", error
+            "activity",
+            error
         )
 
 
+# ==========================================
+# ID COMMAND
+# ==========================================
+
 @serialized
-async def id_command(update, context):
+async def id_command(
+    update,
+    context
+):
 
     if not private(update):
         return
 
     tg_id = update.effective_user.id
 
-    await clear_flow(context, tg_id)
+    await track_message(update)
 
-    await ui.render(
+    await clear_flow(
+        context,
+        tg_id
+    )
+
+    await ui.render_new(
         context,
         tg_id,
         f"رقم حسابك:\n\n{tg_id}",
@@ -800,42 +919,56 @@ async def id_command(update, context):
     )
 
 
+# ==========================================
+# ADMIN COMMAND
+# ==========================================
+
 @serialized
-async def admin_command(update, context):
+async def admin_command(
+    update,
+    context
+):
 
     if not private(update):
         return
 
     tg_id = update.effective_user.id
 
+    await track_message(update)
+
     if not kb.is_admin(tg_id):
 
-        await context.bot.send_message(
-            chat_id=tg_id,
-            text="لا تملك صلاحية الوصول."
+        await ui.send_independent_message(
+            context,
+            tg_id,
+            "لا تملك صلاحية الوصول."
         )
 
         return
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
     try:
 
         await admin.show_admin(
-            context, tg_id
+            context,
+            tg_id
         )
 
     except Exception as error:
 
         await report_error(
-            "admin", error
+            "admin",
+            error
         )
 
-        await ui.render(
+        await ui.show_error(
             context,
             tg_id,
-            "تعذر فتح مركز التحكم.",
-            back()
+            "تعذر فتح مركز التحكم."
         )
 
 
@@ -843,7 +976,10 @@ async def admin_command(update, context):
 # ACCOUNT LINKING
 # ==========================================
 
-def linked_to_another_account(tg_id, moodle_id):
+def linked_to_another_account(
+    tg_id,
+    moodle_id
+):
 
     with db.database() as cur:
 
@@ -861,7 +997,10 @@ def linked_to_another_account(tg_id, moodle_id):
         return cur.fetchone() is not None
 
 
-async def show_duplicate_account(context, tg_id):
+async def show_duplicate_account(
+    context,
+    tg_id
+):
 
     await ui.render(
         context,
@@ -876,7 +1015,10 @@ async def show_duplicate_account(context, tg_id):
         ),
         markup([
             [
-                button("🔄 إعادة المحاولة", "link")
+                button(
+                    "🔄 إعادة المحاولة",
+                    "link"
+                )
             ],
             [
                 button(
@@ -899,10 +1041,15 @@ async def show_restricted_login(
     await ui.render(
         context,
         tg_id,
-        ac.restriction_text(restriction),
+        ac.restriction_text(
+            restriction
+        ),
         markup([
             [
-                button("🔗 ربط حساب آخر", "relink")
+                button(
+                    "🔗 ربط حساب آخر",
+                    "relink"
+                )
             ],
             [
                 button(
@@ -916,11 +1063,19 @@ async def show_restricted_login(
     )
 
 
-async def start_link(context, tg_id):
+async def start_link(
+    context,
+    tg_id
+):
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
-    context.user_data["link_state"] = "username"
+    context.user_data["link_state"] = (
+        "username"
+    )
 
     context.user_data["link_started"] = (
         time.monotonic()
@@ -937,25 +1092,94 @@ async def start_link(context, tg_id):
         markup([
             support_button(),
             [
-                button("❌ إلغاء", "home")
+                button(
+                    "❌ إلغاء",
+                    "home"
+                )
             ]
         ])
     )
 
 
-def login_moodle(username, password):
+def login_moodle(
+    username,
+    password
+):
 
-    with Moodle("") as api:
+    return Moodle.login_with_password(
+        username,
+        password
+    )
 
-        return api.login_with_password(
-            username,
-            password
+
+def login_error_text(error):
+
+    code = getattr(
+        error,
+        "code",
+        None
+    )
+
+    connection_errors = {
+        "TIMEOUT",
+        "CONNECTION_ERROR",
+        "REQUEST_ERROR",
+        "SSL_ERROR"
+    }
+
+    identity_errors = {
+        "IDENTITY_MISMATCH",
+        "PROFILE_ID_MISMATCH",
+        "USER_ID_NOT_FOUND",
+        "AUTH_NOT_VERIFIED",
+        "RESTORE_FAILED",
+        "SESSION_COOKIE_MISSING",
+        "RESTORE_COOKIE_MISSING"
+    }
+
+    if code in connection_errors:
+
+        return (
+            "⚠️ تعذر الاتصال بمودل الجامعة.\n\n"
+            "حاول مجدداً لاحقاً."
         )
 
+    if code == "HTTP_429":
 
-async def handle_link_message(update, context):
+        return (
+            "⚠️ منصة الجامعة مشغولة حالياً.\n\n"
+            "يرجى المحاولة لاحقاً."
+        )
+
+    if code in identity_errors:
+
+        return (
+            "⚠️ تعذر التحقق من جلسة حسابك.\n\n"
+            "يرجى إعادة المحاولة أو التواصل "
+            "مع الدعم."
+        )
+
+    if code == "LOGIN_FORM_RETURNED":
+
+        return (
+            "⚠️ لم يقبل مودل تسجيل الدخول.\n\n"
+            "تحقق من بياناتك وحالة حسابك "
+            "على موقع الجامعة."
+        )
+
+    return (
+        "⚠️ تعذر ربط الحساب.\n\n"
+        "حاول مجدداً أو تواصل مع الدعم."
+    )
+
+
+async def handle_link_message(
+    update,
+    context
+):
 
     user = update.effective_user
+
     tg_id = user.id
 
     state = context.user_data.get(
@@ -974,10 +1198,14 @@ async def handle_link_message(update, context):
         if state == "password":
 
             await delete_input_safely(
-                update, context
+                update,
+                context
             )
 
-        await clear_flow(context, tg_id)
+        await clear_flow(
+            context,
+            tg_id
+        )
 
         await ui.render(
             context,
@@ -999,6 +1227,13 @@ async def handle_link_message(update, context):
 
     if not update.message.text:
 
+        if state == "password":
+
+            await delete_input_safely(
+                update,
+                context
+            )
+
         await ui.render(
             context,
             tg_id,
@@ -1006,7 +1241,10 @@ async def handle_link_message(update, context):
             markup([
                 support_button(),
                 [
-                    button("❌ إلغاء", "home")
+                    button(
+                        "❌ إلغاء",
+                        "home"
+                    )
                 ]
             ])
         )
@@ -1031,7 +1269,10 @@ async def handle_link_message(update, context):
                 markup([
                     support_button(),
                     [
-                        button("❌ إلغاء", "home")
+                        button(
+                            "❌ إلغاء",
+                            "home"
+                        )
                     ]
                 ])
             )
@@ -1042,14 +1283,17 @@ async def handle_link_message(update, context):
             university_number
         )
 
-        context.user_data["link_state"] = "password"
+        context.user_data["link_state"] = (
+            "password"
+        )
 
         context.user_data["link_started"] = (
             time.monotonic()
         )
 
         await delete_input_safely(
-            update, context
+            update,
+            context
         )
 
         await ui.render(
@@ -1060,14 +1304,17 @@ async def handle_link_message(update, context):
                 "━━━━━━━━━━━━━━━━━━\n\n"
                 "أدخل كلمة مرور حسابك الجامعي.\n\n"
                 "لا نحفظ كلمة مرورك، ونحاول حذف "
-                "رسالتها فور استلامها.\n"
+                "رسالتها فور استلامها.\n\n"
                 "محادثات البوت ليست مشفرة "
                 "من طرف إلى طرف."
             ),
             markup([
                 support_button(),
                 [
-                    button("❌ إلغاء", "home")
+                    button(
+                        "❌ إلغاء",
+                        "home"
+                    )
                 ]
             ])
         )
@@ -1083,15 +1330,21 @@ async def handle_link_message(update, context):
 
     password = update.message.text
 
-    context.user_data.pop("link_state", None)
-    context.user_data.pop("link_started", None)
+    context.user_data.pop(
+        "link_state", None
+    )
+
+    context.user_data.pop(
+        "link_started", None
+    )
 
     cookie = None
 
     try:
 
         await delete_input_safely(
-            update, context
+            update,
+            context
         )
 
         await ui.loading(
@@ -1143,7 +1396,8 @@ async def handle_link_message(update, context):
         if duplicate:
 
             await show_duplicate_account(
-                context, tg_id
+                context,
+                tg_id
             )
 
             return True
@@ -1158,32 +1412,13 @@ async def handle_link_message(update, context):
 
         clear_cache(context)
 
-        identity_saved = await bg(
+        await bg(
             ac.save_identity,
             tg_id,
             uid,
             university_number,
             user.username
         )
-
-        if not identity_saved:
-
-            await ui.render(
-                context,
-                tg_id,
-                "تعذر إكمال الربط.",
-                markup([
-                    [
-                        button(
-                            "🔄 إعادة المحاولة",
-                            "relink"
-                        )
-                    ],
-                    support_button()
-                ])
-            )
-
-            return True
 
         allowed, reason, restriction = await bg(
             security.can_link_account,
@@ -1225,7 +1460,8 @@ async def handle_link_message(update, context):
             raise
 
         await show_duplicate_account(
-            context, tg_id
+            context,
+            tg_id
         )
 
         return True
@@ -1233,16 +1469,14 @@ async def handle_link_message(update, context):
     except MoodleError as error:
 
         await report_error(
-            "moodle", error
+            "moodle_login",
+            error
         )
 
         await ui.render(
             context,
             tg_id,
-            (
-                "⚠️ تعذر ربط الحساب.\n\n"
-                "تأكد من بياناتك وحاول مجدداً."
-            ),
+            login_error_text(error),
             markup([
                 [
                     button(
@@ -1263,7 +1497,8 @@ async def handle_link_message(update, context):
         cookie = None
 
     await show_home(
-        context, tg_id
+        context,
+        tg_id
     )
 
     return True
@@ -1273,7 +1508,11 @@ async def handle_link_message(update, context):
 # ACCOUNT INFORMATION
 # ==========================================
 
-async def show_account(context, tg_id, user):
+async def show_account(
+    context,
+    tg_id,
+    user
+):
 
     identity = await bg(
         support.get_identity,
@@ -1301,14 +1540,23 @@ async def show_account(context, tg_id, user):
         text,
         markup([
             [
-                button("🔄 تحديث الربط", "relink")
+                button(
+                    "🔄 تحديث الربط",
+                    "relink"
+                )
             ],
             [
-                button("🔓 فك الربط", "unlink")
+                button(
+                    "🔓 فك الربط",
+                    "unlink"
+                )
             ],
             support_button(),
             [
-                button("ℹ️ حول البوت", "about")
+                button(
+                    "ℹ️ حول البوت",
+                    "about"
+                )
             ],
             home_button()
         ])
@@ -1319,9 +1567,15 @@ async def show_account(context, tg_id, user):
 # ACCOUNT UNLINK
 # ==========================================
 
-async def ask_unlink(context, tg_id):
+async def ask_unlink(
+    context,
+    tg_id
+):
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
     identity = await bg(
         support.get_identity,
@@ -1368,13 +1622,19 @@ async def ask_unlink(context, tg_id):
                 )
             ],
             [
-                button("❌ إلغاء", "home")
+                button(
+                    "❌ إلغاء",
+                    "home"
+                )
             ]
         ])
     )
 
 
-def unlink_if_same(tg_id, expected_moodle_id):
+def unlink_if_same(
+    tg_id,
+    expected_moodle_id
+):
 
     with db.database() as cur:
 
@@ -1399,7 +1659,8 @@ def unlink_if_same(tg_id, expected_moodle_id):
             return False
 
         db._delete_user_data(
-            cur, tg_id
+            cur,
+            tg_id
         )
 
         return True
@@ -1416,6 +1677,13 @@ async def confirm_safe_unlink(
     )
 
     if not confirmation:
+
+        await ui.show_error(
+            context,
+            tg_id,
+            "أعد فتح خيار فك الربط."
+        )
+
         return
 
     if confirmation["nonce"] != nonce:
@@ -1451,7 +1719,10 @@ async def confirm_safe_unlink(
 
     clear_cache(context)
 
-    await clear_flow(context, tg_id)
+    await clear_flow(
+        context,
+        tg_id
+    )
 
     if not removed:
 
@@ -1470,7 +1741,10 @@ async def confirm_safe_unlink(
         "✅ تم فك ربط الحساب.",
         markup([
             [
-                button("🔗 ربط حسابي", "link")
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
+                )
             ],
             support_button(),
             home_button()
@@ -1479,10 +1753,15 @@ async def confirm_safe_unlink(
 
 
 @serialized
-async def unlink_command(update, context):
+async def unlink_command(
+    update,
+    context
+):
 
     if not private(update):
         return
+
+    await track_message(update)
 
     await ask_unlink(
         context,
@@ -1629,7 +1908,8 @@ async def get_course(
 def paginate(items, page):
 
     maximum = max(
-        0, (len(items) - 1) // PAGE_SIZE
+        0,
+        (len(items) - 1) // PAGE_SIZE
     )
 
     page = min(
@@ -1646,7 +1926,12 @@ def paginate(items, page):
     )
 
 
-def navigation(kind, cid, page, maximum):
+def navigation(
+    kind,
+    cid,
+    page,
+    maximum
+):
 
     row = []
 
@@ -1701,7 +1986,8 @@ async def show_courses(
     )
 
     items, page, maximum = paginate(
-        courses, page
+        courses,
+        page
     )
 
     text = (
@@ -1718,7 +2004,8 @@ async def show_courses(
         rows.append([
             button(
                 "📘 " + short(
-                    item["fullname"], 50
+                    item["fullname"],
+                    50
                 ),
                 f"c_{item['id']}"
             )
@@ -1730,7 +2017,10 @@ async def show_courses(
 
     rows.extend(
         navigation(
-            "courses", 0, page, maximum
+            "courses",
+            0,
+            page,
+            maximum
         )
     )
 
@@ -1756,16 +2046,24 @@ def module_filter(module, kind):
     category = module_kind(module)
 
     groups = {
+
         "files": {
-            "pdf", "file"
+            "pdf",
+            "file"
         },
+
         "lect": {
-            "lecture", "video",
-            "pdf", "file", "link"
+            "lecture",
+            "video",
+            "pdf",
+            "file",
+            "link"
         },
+
         "videos": {
             "video"
         },
+
         "announce": {
             "announcement",
             "forum",
@@ -1774,7 +2072,8 @@ def module_filter(module, kind):
     }
 
     return category in groups.get(
-        kind, set()
+        kind,
+        set()
     )
 
 
@@ -1872,9 +2171,15 @@ async def show_course(
                 f"progress_{cid}"
             )
         ],
-        refresh_button("course", cid),
+        refresh_button(
+            "course",
+            cid
+        ),
         [
-            button("↩ موادي", "courses")
+            button(
+                "↩ موادي",
+                "courses"
+            )
         ],
         home_button()
     ]
@@ -1911,7 +2216,8 @@ async def show_modules(
     ]
 
     items, page, maximum = paginate(
-        modules, page
+        modules,
+        page
     )
 
     titles = {
@@ -1933,9 +2239,14 @@ async def show_modules(
 
     for item in items:
 
-        _, icon, _ = radar.classify_module(item)
+        _, icon, _ = radar.classify_module(
+            item
+        )
 
-        name = short(item.get("name"), 50)
+        name = short(
+            item.get("name"),
+            50
+        )
 
         callback = (
             f"file_{cid}_{item['id']}"
@@ -1956,12 +2267,18 @@ async def show_modules(
 
     rows.extend(
         navigation(
-            kind, cid, page, maximum
+            kind,
+            cid,
+            page,
+            maximum
         )
     )
 
     rows.extend([
-        refresh_button(kind, cid),
+        refresh_button(
+            kind,
+            cid
+        ),
         [
             button(
                 "↩ العودة للمادة",
@@ -2045,7 +2362,8 @@ async def show_module(
     rows = []
 
     if module.get("modname") in (
-        "resource", "folder"
+        "resource",
+        "folder"
     ):
 
         callback = f"dl_{cid}_{mid}"
@@ -2066,7 +2384,10 @@ async def show_module(
     if url:
 
         rows.append([
-            B("🌐 فتح المحتوى", url=url)
+            B(
+                "🌐 فتح المحتوى",
+                url=url
+            )
         ])
 
     rows.extend([
@@ -2161,20 +2482,42 @@ async def send_file(
     ):
         return
 
-    await context.bot.send_document(
-        chat_id=tg_id,
+    # Send file independently and move
+    # the active interface below it.
+
+    await ui.send_independent_document(
+        context=context,
+        tg_id=tg_id,
         document=InputFile(
             io.BytesIO(result["data"]),
             filename=result["filename"]
         ),
-        caption="Azhar Plus"
+        caption=short(
+            module.get("name") or
+            "Azhar Plus",
+            500
+        )
     )
 
     await ui.render(
         context,
         tg_id,
         "✅ تم إرسال الملف.",
-        back(f"file_{cid}_{mid}")
+        markup([
+            [
+                button(
+                    "↩ العودة للمحاضرة",
+                    f"file_{cid}_{mid}"
+                )
+            ],
+            [
+                button(
+                    "📚 العودة للمادة",
+                    f"c_{cid}"
+                )
+            ],
+            home_button()
+        ])
     )
 
 
@@ -2257,7 +2600,8 @@ async def show_events(
     count = len(items)
 
     items, page, maximum = paginate(
-        items, page
+        items,
+        page
     )
 
     text = (
@@ -2328,7 +2672,10 @@ async def show_events(
             if url:
 
                 rows.append([
-                    B(name[:45], url=url)
+                    B(
+                        name[:45],
+                        url=url
+                    )
                 ])
 
     if not items:
@@ -2341,21 +2688,32 @@ async def show_events(
 
     rows.extend(
         navigation(
-            kind, cid, page, maximum
+            kind,
+            cid,
+            page,
+            maximum
         )
     )
 
     rows.append(
-        refresh_button(kind, cid)
+        refresh_button(
+            kind,
+            cid
+        )
     )
 
     if cid:
 
         rows.append([
-            button("↩ المادة", f"c_{cid}")
+            button(
+                "↩ المادة",
+                f"c_{cid}"
+            )
         ])
 
-    rows.append(home_button())
+    rows.append(
+        home_button()
+    )
 
     await ui.render(
         context,
@@ -2417,12 +2775,18 @@ async def show_assignment(
     if url:
 
         rows.append([
-            B("🌐 فتح الواجب", url=url)
+            B(
+                "🌐 فتح الواجب",
+                url=url
+            )
         ])
 
     rows.extend([
         [
-            button("↩ واجباتي", "assign")
+            button(
+                "↩ واجباتي",
+                "assign"
+            )
         ],
         home_button()
     ])
@@ -2452,7 +2816,11 @@ def announcements_enabled(tg_id):
         return cur.fetchone() is None
 
 
-async def show_settings(context, tg_id, user):
+async def show_settings(
+    context,
+    tg_id,
+    user
+):
 
     enabled = bool(
         user.get("notifications")
@@ -2466,10 +2834,8 @@ async def show_settings(context, tg_id, user):
     text = (
         "🔔 الإشعارات\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-
         f"إشعارات المواد: "
         f"{'مفعلة ✅' if enabled else 'متوقفة 🔕'}\n\n"
-
         f"الإعلانات: "
         f"{'مفعلة ✅' if announcements else 'متوقفة 🔕'}"
     )
@@ -2553,7 +2919,11 @@ async def show_notification_history(
 # HELP AND PRIVACY
 # ==========================================
 
-async def show_help(context, tg_id, kind):
+async def show_help(
+    context,
+    tg_id,
+    kind
+):
 
     if kind == "about":
 
@@ -2573,7 +2943,9 @@ async def show_help(context, tg_id, kind):
             "لا نحفظ كلمة مرورك.\n\n"
             "نحتفظ بجلسة الدخول مشفرة "
             "لمتابعة حسابك الجامعي.\n\n"
-            "يمكنك فك الربط في أي وقت."
+            "يمكنك فك الربط في أي وقت.\n\n"
+            "محادثات البوت ليست مشفرة "
+            "من طرف إلى طرف."
         )
 
     else:
@@ -2583,7 +2955,8 @@ async def show_help(context, tg_id, kind):
             "━━━━━━━━━━━━━━━━━━\n\n"
             "1. اضغط ربط حسابي.\n\n"
             "2. أدخل رقمك الجامعي.\n\n"
-            "3. أدخل كلمة المرور."
+            "3. أدخل كلمة المرور.\n\n"
+            "إذا واجهت مشكلة تواصل مع الدعم."
         )
 
     await ui.render(
@@ -2592,10 +2965,16 @@ async def show_help(context, tg_id, kind):
         text,
         markup([
             [
-                button("🔗 ربط حسابي", "link")
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
+                )
             ],
             [
-                button("🔒 الخصوصية", "privacy")
+                button(
+                    "🔒 الخصوصية",
+                    "privacy"
+                )
             ],
             support_button(),
             home_button()
@@ -2609,14 +2988,14 @@ async def show_help(context, tg_id, kind):
 
 def radar_enabled():
 
-    return admin.get_setting(
-        "radar_enabled", "1"
-    ) == "1"
+    return admin.radar_enabled()
 
 
 def toggle_radar(admin_id):
 
-    admin.require_admin(admin_id)
+    admin.require_admin(
+        admin_id
+    )
 
     with db.database() as cur:
 
@@ -2643,9 +3022,14 @@ def toggle_radar(admin_id):
     )
 
 
-async def admin_features(context, tg_id):
+async def admin_features(
+    context,
+    tg_id
+):
 
-    enabled = await bg(radar_enabled)
+    enabled = await bg(
+        radar_enabled
+    )
 
     await ui.render(
         context,
@@ -2714,9 +3098,14 @@ BROADCAST_ROUTES = {
 }
 
 
-async def route_admin(update, context, data):
+async def route_admin(
+    update,
+    context,
+    data
+):
 
     tg_id = update.effective_user.id
+
     query = update.callback_query
 
     if not kb.is_admin(tg_id):
@@ -2828,7 +3217,10 @@ async def route_admin(update, context, data):
 
         await answer(query)
 
-        await bg(toggle_radar, tg_id)
+        await bg(
+            toggle_radar,
+            tg_id
+        )
 
         await admin_features(
             context,
@@ -2925,7 +3317,10 @@ async def open_view(
 # ==========================================
 
 @serialized
-async def callback_handler(update, context):
+async def callback_handler(
+    update,
+    context
+):
 
     query = update.callback_query
 
@@ -2980,6 +3375,13 @@ async def callback_handler(update, context):
 
             return
 
+        if not current and query.message:
+
+            await ui.mark_new_message(
+                tg_id,
+                query.message.message_id
+            )
+
         # ==================================
         # SUPPORT
         # ==================================
@@ -3030,11 +3432,15 @@ async def callback_handler(update, context):
 
             return
 
-        if data.startswith("confirm_unlink:"):
+        if data.startswith(
+            "confirm_unlink:"
+        ):
 
             await answer(query)
 
-            nonce = data.split(":", 1)[1]
+            nonce = data.split(
+                ":", 1
+            )[1]
 
             await confirm_safe_unlink(
                 context,
@@ -3058,7 +3464,10 @@ async def callback_handler(update, context):
         # ACCOUNT LINKING
         # ==================================
 
-        if data in ("link", "relink"):
+        if data in (
+            "link",
+            "relink"
+        ):
 
             await answer(query)
 
@@ -3107,7 +3516,8 @@ async def callback_handler(update, context):
         except Exception as error:
 
             await report_error(
-                "database", error
+                "activity",
+                error
             )
 
         if (
@@ -3252,7 +3662,9 @@ async def callback_handler(update, context):
                 data
             )
 
-        elif data.startswith("assign_course_"):
+        elif data.startswith(
+            "assign_course_"
+        ):
 
             cid = int(
                 data.removeprefix(
@@ -3286,7 +3698,9 @@ async def callback_handler(update, context):
 
         elif data.startswith("file_"):
 
-            cid, mid = data[5:].split("_", 1)
+            cid, mid = data[5:].split(
+                "_", 1
+            )
 
             await show_module(
                 context,
@@ -3298,7 +3712,9 @@ async def callback_handler(update, context):
 
         elif data.startswith("dl_"):
 
-            cid, mid = data[3:].split("_", 1)
+            cid, mid = data[3:].split(
+                "_", 1
+            )
 
             await send_file(
                 context,
@@ -3324,7 +3740,9 @@ async def callback_handler(update, context):
             "announce_"
         )):
 
-            kind, cid = data.split("_", 1)
+            kind, cid = data.split(
+                "_", 1
+            )
 
             await show_modules(
                 context,
@@ -3336,7 +3754,9 @@ async def callback_handler(update, context):
 
         elif data.startswith("v:"):
 
-            _, kind, cid, page = data.split(":")
+            _, kind, cid, page = data.split(
+                ":"
+            )
 
             await open_view(
                 context,
@@ -3349,7 +3769,9 @@ async def callback_handler(update, context):
 
         elif data.startswith("r:"):
 
-            _, kind, cid = data.split(":")
+            _, kind, cid = data.split(
+                ":"
+            )
 
             await open_view(
                 context,
@@ -3479,7 +3901,8 @@ async def callback_handler(update, context):
     except MoodleError as error:
 
         await report_error(
-            "moodle", error
+            "moodle",
+            error
         )
 
         await ui.render(
@@ -3494,11 +3917,19 @@ async def callback_handler(update, context):
 
     except Exception as error:
 
-        await report_error(
-            "interface", error
+        source = (
+            "admin"
+            if data == "admin"
+            or data.startswith("admin_")
+            else "interface"
         )
 
-        await ui.render(
+        await report_error(
+            source,
+            error
+        )
+
+        await ui.show_error(
             context,
             tg_id,
             "تعذر تنفيذ العملية. حاول مجدداً.",
@@ -3514,7 +3945,10 @@ async def callback_handler(update, context):
 # ==========================================
 
 @serialized
-async def message_handler(update, context):
+async def message_handler(
+    update,
+    context
+):
 
     if not private(update):
         return
@@ -3530,8 +3964,14 @@ async def message_handler(update, context):
 
     try:
 
-        # Account linking is handled separately
-        # from restricted university sessions.
+        # Record the user's new message,
+        # so the next screen appears below it.
+
+        await track_message(update)
+
+        # ==================================
+        # ACCOUNT LINKING
+        # ==================================
 
         if link_state:
 
@@ -3567,8 +4007,9 @@ async def message_handler(update, context):
 
             return
 
-        # Support remains available to
-        # blocked and unlinked students.
+        # ==================================
+        # SUPPORT
+        # ==================================
 
         if context.user_data.get(
             "support_step"
@@ -3581,16 +4022,33 @@ async def message_handler(update, context):
 
             return
 
+        # ==================================
+        # ACCESS
+        # ==================================
+
         if not await access_allowed(
             update,
             context
         ):
             return
 
-        await bg(
-            security.track_activity,
-            tg_id
-        )
+        try:
+
+            await bg(
+                security.track_activity,
+                tg_id
+            )
+
+        except Exception as error:
+
+            await report_error(
+                "activity",
+                error
+            )
+
+        # ==================================
+        # ADMIN INPUT
+        # ==================================
 
         if kb.is_admin(tg_id):
 
@@ -3611,6 +4069,10 @@ async def message_handler(update, context):
                 context
             ):
                 return
+
+        # ==================================
+        # STUDY INPUT
+        # ==================================
 
         user = await bg(
             db.get_user,
@@ -3638,7 +4100,10 @@ async def message_handler(update, context):
         await ui.render(
             context,
             tg_id,
-            "انتهت جلسة حسابك. يرجى إعادة الربط.",
+            (
+                "⚠️ انتهت جلسة حسابك.\n\n"
+                "يرجى إعادة الربط."
+            ),
             markup([
                 [
                     button(
@@ -3666,10 +4131,11 @@ async def message_handler(update, context):
             )
 
         await report_error(
-            "telegram", error
+            "telegram_message",
+            error
         )
 
-        await ui.render(
+        await ui.show_error(
             context,
             tg_id,
             "تعذر تنفيذ العملية. حاول مجدداً.",
@@ -3686,29 +4152,60 @@ async def message_handler(update, context):
 
 async def radar_job(context):
 
-    if not await bg(radar_enabled):
-        return
+    try:
 
-    if await bg(admin.maintenance_enabled):
-        return
+        if not await bg(
+            radar_enabled
+        ):
+            return
 
-    await radar.check_reminders(
-        context
-    )
+        if await bg(
+            admin.maintenance_enabled
+        ):
+            return
+
+        await radar.check_reminders(
+            context
+        )
+
+    except Exception as error:
+
+        await report_error(
+            "radar_job",
+            error
+        )
 
 
 async def broadcast_job(context):
 
-    await broadcast.broadcast_worker(
-        context
-    )
+    try:
+
+        await broadcast.broadcast_worker(
+            context
+        )
+
+    except Exception as error:
+
+        await report_error(
+            "broadcast_job",
+            error
+        )
 
 
 async def focus_job(context):
 
-    await study.focus_worker(
-        context
-    )
+    try:
+
+        await study.focus_worker(
+            context
+        )
+
+    except Exception as error:
+
+        await report_error(
+            "focus_job",
+            error
+        )
 
 
 async def cleanup_cache_job(context):
@@ -3730,7 +4227,9 @@ async def cleanup_cache_job(context):
 
             if cache[key]["expires"] <= now:
 
-                cache.pop(key, None)
+                cache.pop(
+                    key, None
+                )
 
         if not cache:
 
@@ -3746,8 +4245,6 @@ async def cleanup_cache_job(context):
 async def post_init(application):
 
     global READY
-
-    # Only START appears in the command menu.
 
     await application.bot.set_my_commands([
         (
@@ -3792,7 +4289,12 @@ async def post_init(application):
     )
 
     print(
-        "Start menu: fresh message",
+        "Smart bottom interface: enabled",
+        flush=True
+    )
+
+    print(
+        "Fresh start menu: enabled",
         flush=True
     )
 
@@ -3806,9 +4308,14 @@ async def post_init(application):
         flush=True
     )
 
+    print(
+        "Moodle login diagnostics: enabled",
+        flush=True
+    )
+
 
 # ==========================================
-# INITIALIZE ENGINES
+# INITIALIZE ALL ENGINES
 # ==========================================
 
 def initialize():
