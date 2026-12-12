@@ -1,118 +1,118 @@
 import time
 import asyncio
 import logging
+import secrets
+import re
 
 from urllib.parse import urlsplit
+from datetime import datetime
 
 from telegram import InlineKeyboardButton as B
 from telegram import InlineKeyboardMarkup as K
+from telegram.error import TelegramError
 
 from config import Config
-from database import database
-from ai_engine import global_usage
+from database import database, _delete_user_data
 
-from keyboards import (
-    is_admin,
-    admin_menu,
-    admin_user_menu,
-    back_button
-)
+import ai_engine as ai
+import keyboards as kb
+import account_control as ac
+import support
 
 from interface import (
     render,
-    delete_input
+    delete_input,
+    reset_interface,
+    send_independent_message
 )
 
 
 # ==========================================
-# AZHAR PLUS 2.0
-# ADMIN CONTROL ENGINE
+# AZHAR PLUS 2.1
+# ADVANCED ADMIN CONTROL CENTER
 # ==========================================
+
+VERSION = "2.1.0"
 
 logger = logging.getLogger(__name__)
 
-ADMIN_PAGE_SIZE = 8
+ADMIN_PAGE_SIZE = 10
+AUDIT_PAGE_SIZE = 6
+
+is_admin = kb.is_admin
+admin_menu = kb.admin_menu
+admin_user_menu = kb.admin_user_menu
+back_button = kb.back_button
+global_usage = ai.global_usage
+
+FEATURE_DEFAULTS = dict(
+    kb.FEATURE_DEFAULTS
+)
+
+FEATURE_LABELS = dict(
+    kb.FEATURE_LABELS
+)
+
+FEATURE_PREFIX = "feature:"
+
+SYSTEM_DEFAULTS = {
+    "maintenance": "0",
+    "ai_paused": "0",
+    "radar_enabled": "1"
+}
 
 
 # ==========================================
-# DATABASE INITIALIZATION
+# GENERAL HELPERS
 # ==========================================
 
-def init_admin():
+async def bg(function, *args):
 
-    with database() as cur:
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS admin_blocks (
-                telegram_id BIGINT PRIMARY KEY,
-                blocked_by BIGINT NOT NULL,
-                created_at BIGINT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS admin_settings (
-                setting_key TEXT PRIMARY KEY,
-                setting_value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS admin_broadcasts (
-                id BIGSERIAL PRIMARY KEY,
-                request_id TEXT UNIQUE NOT NULL,
-                admin_id BIGINT NOT NULL,
-                scope TEXT NOT NULL,
-                message_type TEXT NOT NULL,
-                recipients INTEGER DEFAULT 0,
-                success_count INTEGER DEFAULT 0,
-                failed_count INTEGER DEFAULT 0,
-                status TEXT DEFAULT 'running',
-                created_at BIGINT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS admin_audit (
-                id BIGSERIAL PRIMARY KEY,
-                admin_id BIGINT NOT NULL,
-                action TEXT NOT NULL,
-                details TEXT DEFAULT '',
-                created_at BIGINT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS admin_opt_out (
-                telegram_id BIGINT PRIMARY KEY
-                    REFERENCES users(telegram_id)
-                    ON DELETE CASCADE
-            );
-        """)
-
-        cur.execute("""
-            INSERT INTO admin_settings (
-                setting_key,
-                setting_value
-            )
-
-            VALUES
-                ('maintenance', '0'),
-                ('ai_paused', '0'),
-                ('radar_enabled', '1')
-
-            ON CONFLICT DO NOTHING
-        """)
-
-        cur.execute("""
-            UPDATE admin_broadcasts
-
-            SET status = 'interrupted'
-
-            WHERE status = 'running'
-        """)
-
-    print(
-        "Azhar Admin initialized!",
-        flush=True
+    return await asyncio.to_thread(
+        function,
+        *args
     )
 
 
-# ==========================================
-# ADMIN SECURITY
-# ==========================================
+def btn(text, data):
+
+    return B(
+        text,
+        callback_data=data
+    )
+
+
+def short(value, limit=100):
+
+    return str(
+        value or ""
+    ).strip()[:limit]
+
+
+def now_ts():
+
+    return int(time.time())
+
+
+def format_date(timestamp):
+
+    if not timestamp:
+        return "غير محدد"
+
+    return datetime.fromtimestamp(
+        int(timestamp),
+        Config.TIMEZONE
+    ).strftime("%d/%m/%Y - %H:%M")
+
+
+def state_label(enabled):
+
+    return (
+        "مفعلة 🟢"
+        if enabled
+        else "متوقفة 🔴"
+    )
+
 
 def require_admin(admin_id):
 
@@ -129,25 +129,182 @@ def authorized(update):
         update.effective_user
         and update.effective_chat
         and update.effective_chat.type == "private"
-        and is_admin(
-            update.effective_user.id
-        )
+        and is_admin(update.effective_user.id)
     )
 
 
 def admin_back():
 
     return K([
-
         [
-            B(
-                "↩ لوحة التحكم",
-                callback_data="admin"
+            btn(
+                "↩ مركز التحكم",
+                "admin"
             )
         ],
-
         back_button()
     ])
+
+
+def clear_admin_flow(context):
+
+    context.user_data.pop(
+        "admin_step",
+        None
+    )
+
+    context.user_data.pop(
+        "admin_draft",
+        None
+    )
+
+
+# ==========================================
+# DATABASE INITIALIZATION
+# ==========================================
+
+def init_admin():
+
+    with database() as cur:
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS admin_blocks (
+
+                telegram_id BIGINT PRIMARY KEY,
+
+                blocked_by BIGINT NOT NULL,
+
+                created_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_settings (
+
+                setting_key TEXT PRIMARY KEY,
+
+                setting_value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_broadcasts (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                request_id TEXT UNIQUE NOT NULL,
+
+                admin_id BIGINT NOT NULL,
+
+                scope TEXT NOT NULL,
+
+                message_type TEXT NOT NULL,
+
+                recipients INTEGER DEFAULT 0,
+
+                success_count INTEGER DEFAULT 0,
+
+                failed_count INTEGER DEFAULT 0,
+
+                status TEXT DEFAULT 'running',
+
+                created_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_audit (
+
+                id BIGSERIAL PRIMARY KEY,
+
+                admin_id BIGINT NOT NULL,
+
+                action TEXT NOT NULL,
+
+                details TEXT DEFAULT '',
+
+                created_at BIGINT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_opt_out (
+
+                telegram_id BIGINT PRIMARY KEY
+                    REFERENCES users(telegram_id)
+                    ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS
+                idx_admin_audit_created
+
+            ON admin_audit (
+                created_at DESC,
+                id DESC
+            );
+        """)
+
+        defaults = dict(
+            SYSTEM_DEFAULTS
+        )
+
+        for name, enabled in FEATURE_DEFAULTS.items():
+
+            defaults[
+                FEATURE_PREFIX + name
+            ] = "1" if enabled else "0"
+
+        cur.executemany("""
+            INSERT INTO admin_settings (
+
+                setting_key,
+
+                setting_value
+            )
+
+            VALUES (%s, %s)
+
+            ON CONFLICT (setting_key)
+
+            DO NOTHING
+        """, list(defaults.items()))
+
+        cur.execute("""
+            UPDATE admin_broadcasts
+
+            SET status = 'interrupted'
+
+            WHERE status = 'running'
+        """)
+
+    print(
+        "Azhar Admin Control Center 2.1 initialized!",
+        flush=True
+    )
+
+
+# ==========================================
+# ADMIN AUDIT
+# ==========================================
+
+def audit_locked(
+    cur,
+    admin_id,
+    action,
+    details=""
+):
+
+    cur.execute("""
+        INSERT INTO admin_audit (
+
+            admin_id,
+
+            action,
+
+            details,
+
+            created_at
+        )
+
+        VALUES (%s, %s, %s, %s)
+    """, (
+        admin_id,
+        short(action, 100),
+        short(details, 500),
+        now_ts()
+    ))
 
 
 def audit(admin_id, action, details=""):
@@ -156,26 +313,33 @@ def audit(admin_id, action, details=""):
 
     with database() as cur:
 
-        cur.execute("""
-            INSERT INTO admin_audit (
-                admin_id,
-                action,
-                details,
-                created_at
-            )
-
-            VALUES (%s, %s, %s, %s)
-        """, (
+        audit_locked(
+            cur,
             admin_id,
             action,
-            str(details)[:500],
-            int(time.time())
-        ))
+            details
+        )
 
 
 # ==========================================
 # SYSTEM SETTINGS
 # ==========================================
+
+def valid_setting(key):
+
+    if key in SYSTEM_DEFAULTS:
+        return True
+
+    if key.startswith(FEATURE_PREFIX):
+
+        name = key.removeprefix(
+            FEATURE_PREFIX
+        )
+
+        return name in FEATURE_DEFAULTS
+
+    return False
+
 
 def get_setting(key, default="0"):
 
@@ -191,39 +355,42 @@ def get_setting(key, default="0"):
 
         row = cur.fetchone()
 
-        return (
-            row["setting_value"]
-            if row else default
-        )
+    return (
+        row["setting_value"]
+        if row
+        else default
+    )
 
 
 def set_setting(admin_id, key, value):
 
     require_admin(admin_id)
 
-    if key not in (
-        "maintenance",
-        "ai_paused",
-        "radar_enabled"
-    ):
+    if not valid_setting(key):
 
         raise ValueError(
             "Invalid setting"
         )
+
+    if isinstance(value, bool):
+
+        value = "1" if value else "0"
 
     value = str(value)
 
     if value not in ("0", "1"):
 
         raise ValueError(
-            "Invalid value"
+            "Invalid setting value"
         )
 
     with database() as cur:
 
         cur.execute("""
             INSERT INTO admin_settings (
+
                 setting_key,
+
                 setting_value
             )
 
@@ -240,21 +407,12 @@ def set_setting(admin_id, key, value):
             value
         ))
 
-        cur.execute("""
-            INSERT INTO admin_audit (
-                admin_id,
-                action,
-                details,
-                created_at
-            )
-
-            VALUES (%s, %s, %s, %s)
-        """, (
+        audit_locked(
+            cur,
             admin_id,
             "setting_changed",
-            f"{key}={value}",
-            int(time.time())
-        ))
+            f"{key}={value}"
+        )
 
 
 def maintenance_enabled():
@@ -277,6 +435,420 @@ def radar_enabled():
         "radar_enabled",
         "1"
     ) == "1"
+
+
+# ==========================================
+# FEATURE CONTROL
+# ==========================================
+
+def get_features():
+
+    features = dict(
+        FEATURE_DEFAULTS
+    )
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT
+
+                setting_key,
+
+                setting_value
+
+            FROM admin_settings
+
+            WHERE setting_key LIKE %s
+        """, (
+            FEATURE_PREFIX + "%",
+        ))
+
+        for row in cur.fetchall():
+
+            name = row[
+                "setting_key"
+            ].removeprefix(
+                FEATURE_PREFIX
+            )
+
+            if name in features:
+
+                features[name] = (
+                    row["setting_value"] == "1"
+                )
+
+    return features
+
+
+def get_effective_features():
+
+    features = get_features()
+
+    features["ai"] = bool(
+
+        features.get("ai", True)
+
+        and ai.ai_available()
+
+        and not ai_paused()
+    )
+
+    return features
+
+
+def feature_enabled(name):
+
+    if name not in FEATURE_DEFAULTS:
+        return False
+
+    default = (
+        "1"
+        if FEATURE_DEFAULTS[name]
+        else "0"
+    )
+
+    return get_setting(
+
+        FEATURE_PREFIX + name,
+
+        default
+
+    ) == "1"
+
+
+def effective_feature_enabled(name):
+
+    if name not in FEATURE_DEFAULTS:
+        return False
+
+    features = get_effective_features()
+
+    if not features.get(name, False):
+        return False
+
+    if (
+        name.startswith("ai_")
+        or name in (
+            "smart_exam",
+            "exam_sos"
+        )
+    ):
+
+        if not features.get("ai"):
+            return False
+
+    if name == "ai_image":
+
+        return ai.vision_available()
+
+    if name == "ai_voice":
+
+        return ai.audio_available()
+
+    if name == "ai_flashcards":
+
+        return features.get(
+            "flashcards",
+            False
+        )
+
+    if name == "ai_planner":
+
+        return features.get(
+            "planner",
+            False
+        )
+
+    return True
+
+
+def toggle_feature(
+    admin_id,
+    name
+):
+
+    require_admin(admin_id)
+
+    if name not in FEATURE_DEFAULTS:
+
+        raise ValueError(
+            "الخاصية غير موجودة."
+        )
+
+    key = FEATURE_PREFIX + name
+
+    default = (
+        "1"
+        if FEATURE_DEFAULTS[name]
+        else "0"
+    )
+
+    with database() as cur:
+
+        cur.execute("""
+            INSERT INTO admin_settings (
+
+                setting_key,
+
+                setting_value
+            )
+
+            VALUES (%s, %s)
+
+            ON CONFLICT (setting_key)
+
+            DO NOTHING
+        """, (
+            key,
+            default
+        ))
+
+        cur.execute("""
+            UPDATE admin_settings
+
+            SET setting_value = CASE
+
+                WHEN setting_value = '1'
+
+                THEN '0'
+
+                ELSE '1'
+
+            END
+
+            WHERE setting_key = %s
+
+            RETURNING setting_value
+        """, (key,))
+
+        value = cur.fetchone()[
+            "setting_value"
+        ]
+
+        audit_locked(
+
+            cur,
+
+            admin_id,
+
+            "feature_changed",
+
+            f"{name}={value}"
+        )
+
+    return value == "1"
+
+
+def toggle_radar(admin_id):
+
+    require_admin(admin_id)
+
+    with database() as cur:
+
+        cur.execute("""
+            INSERT INTO admin_settings (
+
+                setting_key,
+
+                setting_value
+            )
+
+            VALUES (
+                'radar_enabled',
+                '0'
+            )
+
+            ON CONFLICT (setting_key)
+
+            DO UPDATE SET
+
+                setting_value = CASE
+
+                    WHEN admin_settings.setting_value = '1'
+
+                    THEN '0'
+
+                    ELSE '1'
+
+                END
+
+            RETURNING setting_value
+        """)
+
+        enabled = (
+            cur.fetchone()["setting_value"]
+            == "1"
+        )
+
+        audit_locked(
+
+            cur,
+
+            admin_id,
+
+            "radar_setting_changed",
+
+            str(int(enabled))
+        )
+
+    return enabled
+
+
+# ==========================================
+# CALLBACK FEATURE IDENTIFICATION
+# ==========================================
+
+def feature_for_callback(data):
+
+    data = str(
+        data or ""
+    )
+
+    if (
+        data == "grades"
+        or data.startswith("grades_")
+    ):
+
+        return "grades"
+
+    if (
+        data == "planner"
+        or data.startswith((
+            "planner_",
+            "st_plan",
+            "st_task",
+            "st_daily_"
+        ))
+    ):
+
+        return "planner"
+
+    if (
+        data == "flashcards"
+        or data.startswith((
+            "st_card",
+            "st_rate_"
+        ))
+    ):
+
+        return "flashcards"
+
+    if (
+        data == "analytics"
+        or data == "exam_results"
+        or data.startswith("st_results_")
+    ):
+
+        return "analytics"
+
+    if (
+        data == "focus"
+        or data.startswith("focus_")
+    ):
+
+        return "focus"
+
+    if (
+        data == "study"
+        or data.startswith((
+            "st_",
+            "progress_"
+        ))
+    ):
+
+        return "study"
+
+    if (
+        data == "smart_exam"
+        or data.startswith("exam_")
+        and data != "exam_sos"
+    ):
+
+        return "smart_exam"
+
+    if (
+        data == "exam_sos"
+        or data.startswith("ai_sos_")
+    ):
+
+        return "exam_sos"
+
+    ai_routes = {
+
+        "ai_chat": "ai_chat",
+
+        "ai_pdf": "ai_pdf",
+
+        "ai_image": "ai_image",
+
+        "ai_voice": "ai_voice",
+
+        "ai_lecture": "ai_lecture",
+
+        "ai_summary": "ai_summary",
+
+        "ai_translate": "ai_translate",
+
+        "ai_flashcards": "ai_flashcards",
+
+        "ai_planner": "ai_planner"
+    }
+
+    for prefix, name in ai_routes.items():
+
+        if (
+            data == prefix
+            or data.startswith(prefix + "_")
+        ):
+
+            return name
+
+    if data.startswith("ai_source_"):
+
+        parts = data.split("_")
+
+        source_features = {
+            "exam": "smart_exam",
+            "flashcards": "ai_flashcards",
+            "lecture": "ai_lecture",
+            "summary": "ai_summary",
+            "translate": "ai_translate",
+            "sos": "exam_sos"
+        }
+
+        if len(parts) >= 3:
+
+            return source_features.get(
+                parts[2],
+                "ai"
+            )
+
+    if data.startswith("ai_courseact_"):
+
+        mode = data.rsplit(
+            "_", 1
+        )[-1]
+
+        return {
+
+            "lecture": "ai_lecture",
+
+            "summary": "ai_summary",
+
+            "flashcards": "ai_flashcards",
+
+            "exam": "smart_exam"
+
+        }.get(mode, "ai")
+
+    if (
+        data == "ai"
+        or data.startswith("ai_")
+    ):
+
+        return "ai"
+
+    return None
 
 
 # ==========================================
@@ -335,7 +907,7 @@ def set_announcement_preference(
 
 
 # ==========================================
-# USER SEARCH
+# ADVANCED USER SEARCH
 # ==========================================
 
 def get_users(
@@ -346,92 +918,30 @@ def get_users(
 
     require_admin(admin_id)
 
-    search = str(
-        search or ""
-    ).strip()[:100]
-
-    pattern = f"%{search}%"
-
-    page = max(0, int(page))
-
-    with database() as cur:
-
-        cur.execute("""
-            SELECT COUNT(*) AS total
-
-            FROM users
-
-            WHERE fullname ILIKE %s
-
-            OR CAST(
-                telegram_id AS TEXT
-            ) = %s
-        """, (
-            pattern,
-            search
-        ))
-
-        total = cur.fetchone()["total"]
-
-        max_page = max(
-            0,
-            (total - 1) // ADMIN_PAGE_SIZE
-        )
-
-        page = min(page, max_page)
-
-        cur.execute("""
-            SELECT
-
-                u.telegram_id,
-
-                u.fullname,
-
-                u.notifications,
-
-                EXISTS (
-
-                    SELECT 1
-
-                    FROM active_admin_blocks b
-
-                    WHERE b.telegram_id =
-                        u.telegram_id
-
-                ) AS blocked
-
-            FROM users u
-
-            WHERE u.fullname ILIKE %s
-
-            OR CAST(
-                u.telegram_id AS TEXT
-            ) = %s
-
-            ORDER BY
-                u.fullname,
-                u.telegram_id
-
-            LIMIT %s
-
-            OFFSET %s
-        """, (
-            pattern,
+    students, total, page, maximum = (
+        ac.search_students(
+            admin_id,
             search,
-            ADMIN_PAGE_SIZE,
-            page * ADMIN_PAGE_SIZE
-        ))
+            page
+        )
+    )
 
-        users = [
-            dict(row)
-            for row in cur.fetchall()
-        ]
+    for student in students:
+
+        student["blocked"] = any([
+
+            student.get("telegram_blocked"),
+
+            student.get("moodle_blocked"),
+
+            student.get("pair_blocked")
+        ])
 
     return (
-        users,
+        students,
         total,
         page,
-        max_page
+        maximum
     )
 
 
@@ -453,7 +963,13 @@ def get_user_details(
 
                 u.telegram_id,
 
+                u.moodle_id,
+
                 u.fullname,
+
+                u.university_number,
+
+                u.telegram_username,
 
                 u.notifications,
 
@@ -478,10 +994,10 @@ def get_user_details(
         if not row:
             return None
 
-        user = dict(row)
+        student = dict(row)
 
         cur.execute("""
-            SELECT COUNT(*) AS completed
+            SELECT COUNT(*) AS total
 
             FROM study_progress
 
@@ -490,25 +1006,127 @@ def get_user_details(
             AND completed = TRUE
         """, (target_id,))
 
-        user["completed"] = (
-            cur.fetchone()["completed"]
+        student["completed"] = (
+            cur.fetchone()["total"]
         )
 
         cur.execute("""
             SELECT COALESCE(
-                SUM(duration_minutes), 0
-            ) AS minutes
+                SUM(duration_minutes),
+                0
+            ) AS total
 
             FROM study_sessions
 
             WHERE telegram_id = %s
         """, (target_id,))
 
-        user["minutes"] = (
-            cur.fetchone()["minutes"]
+        student["minutes"] = (
+            cur.fetchone()["total"]
         )
 
-    return user
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM study_tasks
+
+            WHERE telegram_id = %s
+
+            AND completed = FALSE
+        """, (target_id,))
+
+        student["pending_tasks"] = (
+            cur.fetchone()["total"]
+        )
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM flashcards
+
+            WHERE telegram_id = %s
+        """, (target_id,))
+
+        student["flashcards"] = (
+            cur.fetchone()["total"]
+        )
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM quiz_results
+
+            WHERE telegram_id = %s
+        """, (target_id,))
+
+        student["quizzes"] = (
+            cur.fetchone()["total"]
+        )
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM support_tickets
+
+            WHERE telegram_id = %s
+        """, (target_id,))
+
+        student["tickets"] = (
+            cur.fetchone()["total"]
+        )
+
+    return student
+
+
+def get_advanced_user_details(
+    admin_id,
+    target_id
+):
+
+    require_admin(admin_id)
+
+    student = get_user_details(
+        admin_id,
+        target_id
+    )
+
+    if not student:
+        return None
+
+    from moderation import get_active_block
+
+    student["telegram_block"] = (
+        get_active_block(target_id)
+    )
+
+    restrictions = ac.get_active_restrictions(
+
+        admin_id,
+
+        student["moodle_id"]
+    )
+
+    student["restrictions"] = [
+
+        item
+
+        for item in restrictions
+
+        if item["scope"] == "moodle"
+
+        or (
+
+            item["scope"] == "pair"
+
+            and item["telegram_id"] == target_id
+        )
+    ]
+
+    student["ai_usage"] = ai.usage_info(
+        target_id
+    )
+
+    return student
 
 
 # ==========================================
@@ -542,6 +1160,11 @@ def get_admin_stats(admin_id):
 
                 (
                     SELECT COUNT(*)
+                    FROM active_account_restrictions
+                ) AS restrictions,
+
+                (
+                    SELECT COUNT(*)
                     FROM admin_broadcasts
                 ) AS campaigns,
 
@@ -567,7 +1190,41 @@ def get_admin_stats(admin_id):
                 (
                     SELECT COUNT(*)
                     FROM admin_opt_out
-                ) AS opted_out
+                ) AS opted_out,
+
+                (
+                    SELECT COUNT(*)
+                    FROM flashcards
+                ) AS flashcards,
+
+                (
+                    SELECT COUNT(*)
+                    FROM study_tasks
+                ) AS tasks,
+
+                (
+                    SELECT COUNT(*)
+                    FROM study_tasks
+                    WHERE completed = TRUE
+                ) AS completed_tasks,
+
+                (
+                    SELECT COALESCE(
+                        SUM(duration_minutes), 0
+                    )
+                    FROM study_sessions
+                ) AS study_minutes,
+
+                (
+                    SELECT COUNT(*)
+                    FROM support_tickets
+                ) AS tickets,
+
+                (
+                    SELECT COUNT(*)
+                    FROM support_tickets
+                    WHERE status = 'open'
+                ) AS new_tickets
         """)
 
         stats = dict(
@@ -615,9 +1272,7 @@ def extract_message(message):
 
             "kind": "video",
 
-            "file_id": (
-                message.video.file_id
-            ),
+            "file_id": message.video.file_id,
 
             "text": message.caption or ""
         }
@@ -628,9 +1283,7 @@ def extract_message(message):
 
             "kind": "document",
 
-            "file_id": (
-                message.document.file_id
-            ),
+            "file_id": message.document.file_id,
 
             "text": message.caption or ""
         }
@@ -689,7 +1342,7 @@ def parse_button(text):
             and len(url) <= 2000
 
             and not any(
-                c.isspace()
+                c.isspace() or ord(c) < 32
                 for c in url
             )
 
@@ -709,7 +1362,7 @@ def parse_button(text):
     if not label or len(label) > 60:
 
         raise ValueError(
-            "اسم الزر يجب أن يكون قصيراً."
+            "اسم الزر يجب ألا يتجاوز 60 حرفاً."
         )
 
     return {
@@ -731,77 +1384,300 @@ async def show_admin(
 
     require_admin(admin_id)
 
-    context.user_data.pop(
-        "admin_step",
-        None
-    )
+    clear_admin_flow(context)
 
-    context.user_data.pop(
-        "admin_draft",
-        None
-    )
+    stats = await bg(
 
-    text, keyboard = admin_menu(
-        admin_id
-    )
-
-    stats = await asyncio.to_thread(
         get_admin_stats,
+
         admin_id
+    )
+
+    maintenance = await bg(
+        maintenance_enabled
+    )
+
+    features = await bg(
+        get_effective_features
     )
 
     text = (
-        "🛡 AZHAR ADMIN\n"
+        "🛡 AZHAR CONTROL CENTER\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        "👑 أهلاً بك في مركز التحكم.\n\n"
+        "👑 مركز التحكم والإدارة\n\n"
 
         f"👥 الطلاب المسجلون: "
         f"{stats['users']}\n"
 
-        f"🚫 الحظر النشط: "
+        f"🚫 حظر تيليجرام: "
         f"{stats['blocked']}\n"
 
-        f"📢 حملات الإرسال: "
-        f"{stats['campaigns']}\n"
+        f"🔒 قيود الحسابات: "
+        f"{stats['restrictions']}\n"
+
+        f"📩 طلبات الدعم الجديدة: "
+        f"{stats['new_tickets']}\n"
 
         f"✨ طلبات AI اليوم: "
-        f"{stats['ai_used']}/"
-        f"{stats['ai_limit']}\n\n"
+        f"{stats['ai_used']}/{stats['ai_limit']}\n\n"
 
-        f"📱 الإصدار: {Config.APP_VERSION}\n\n"
+        f"🛠 الصيانة: "
+        f"{'مفعلة' if maintenance else 'متوقفة'}\n"
 
-        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"🤖 الذكاء الاصطناعي: "
+        f"{state_label(features['ai'])}\n\n"
 
-        "اختر العملية المطلوبة 👇"
+        f"📱 الإصدار المستهدف: {VERSION}"
     )
 
     rows = [
-        list(row)
-        for row in keyboard.inline_keyboard
-    ]
-
-    rows.insert(
-        max(0, len(rows) - 1),
 
         [
-            B(
-                "📊 نشاط المستخدمين",
-                callback_data="admin_activity"
+            btn(
+                "👥 إدارة الطلاب",
+                "admin_users"
+            ),
+
+            btn(
+                "🔎 البحث",
+                "admin_search"
             )
-        ]
-    )
+        ],
+
+        [
+            btn(
+                f"🎧 مركز الدعم ({stats['new_tickets']})",
+                "asup_menu"
+            )
+        ],
+
+        [
+            btn(
+                "📢 مركز المراسلات",
+                "admin_broadcast"
+            )
+        ],
+
+        [
+            btn(
+                "🚫 إدارة الحظر والربط",
+                "mod_ac_list_0"
+            )
+        ],
+
+        [
+            btn(
+                "📊 الإحصائيات",
+                "admin_stats"
+            ),
+
+            btn(
+                "📈 نشاط الطلاب",
+                "admin_activity"
+            )
+        ],
+
+        [
+            btn(
+                "⚙️ إدارة الخصائص",
+                "admin_features_page_0"
+            )
+        ],
+
+        [
+            btn(
+                "✨ إدارة الذكاء الاصطناعي",
+                "admin_ai"
+            )
+        ],
+
+        [
+            btn(
+                "🛠 وضع الصيانة",
+                "admin_maintenance"
+            ),
+
+            btn(
+                "⚡ حالة النظام",
+                "admin_status"
+            )
+        ],
+
+        [
+            btn(
+                "📋 سجل المراسلات",
+                "admin_history"
+            )
+        ],
+
+        [
+            btn(
+                "🗂 سجل الإدارة",
+                "admin_audit_0"
+            ),
+
+            btn(
+                "⚠️ سجل الأخطاء",
+                "admin_errors"
+            )
+        ],
+
+        back_button()
+    ]
 
     await render(
+
         context,
+
         admin_id,
+
         text,
+
         K(rows)
     )
 
 
 # ==========================================
-# USERS SCREEN
+# FEATURE MANAGEMENT SCREEN
+# ==========================================
+
+async def show_features(
+    context,
+    admin_id,
+    page=0,
+    notice=None
+):
+
+    require_admin(admin_id)
+
+    features = await bg(
+        get_features
+    )
+
+    radar = await bg(
+        radar_enabled
+    )
+
+    caps = ai.capabilities()
+
+    paused = await bg(
+        ai_paused
+    )
+
+    items = list(
+        FEATURE_LABELS.items()
+    )
+
+    page_size = 8
+
+    maximum = max(
+
+        0,
+
+        (len(items) - 1) // page_size
+    )
+
+    page = min(
+
+        max(0, int(page)),
+
+        maximum
+    )
+
+    active = sum(
+
+        1
+
+        for enabled in features.values()
+
+        if enabled
+    )
+
+    text = (
+        "⚙️ إدارة خصائص Azhar Plus\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"🟢 الخصائص المسموحة: "
+        f"{active}/{len(features)}\n\n"
+
+        "اضغط على أي خاصية لتغيير إعدادها.\n\n"
+
+        "🟢 مسموح باستخدامها\n"
+        "🔴 متوقفة إدارياً\n\n"
+
+        "الإيقاف لا يحذف بيانات الطلاب.\n\n"
+
+        f"الصفحة: {page + 1}/{maximum + 1}"
+    )
+
+    if not caps["enabled"]:
+
+        text += (
+            "\n\n⚠️ AI غير مهيأ في إعدادات Render."
+        )
+
+    elif paused:
+
+        text += (
+            "\n\n⏸ AI متوقف إدارياً."
+        )
+
+    if notice:
+
+        text += f"\n\n{notice}"
+
+    keyboard = kb.admin_features_menu(
+
+        admin_id,
+
+        features,
+
+        page,
+
+        radar
+    )
+
+    rows = [
+
+        list(row)
+
+        for row in keyboard.inline_keyboard
+    ]
+
+    # Use a dedicated route to remain compatible
+    # with the older bot.py router.
+
+    for index, row in enumerate(rows):
+
+        rows[index] = [
+
+            btn(
+                button.text,
+                "admin_feature_radar"
+            )
+
+            if button.callback_data == "admin_radar_toggle"
+
+            else button
+
+            for button in row
+        ]
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
+        K(rows)
+    )
+
+
+# ==========================================
+# USER LIST SCREEN
 # ==========================================
 
 async def show_users(
@@ -817,1192 +1693,73 @@ async def show_users(
         ""
     )
 
-    users, total, page, max_page = (
+    users, total, page, maximum = await bg(
 
-        await asyncio.to_thread(
-
-            get_users,
-
-            admin_id,
-
-            search,
-
-            page
-        )
-    )
-
-    text = (
-        "👥 إدارة المستخدمين\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"عدد النتائج: {total}\n"
-
-        f"الصفحة: {page + 1}/{max_page + 1}\n\n"
-    )
-
-    rows = []
-
-    for index, user in enumerate(
-
-        users,
-
-        start=page * ADMIN_PAGE_SIZE + 1
-    ):
-
-        name = str(
-            user["fullname"] or "طالب"
-        )[:70]
-
-        tg_id = user["telegram_id"]
-
-        status = (
-
-            "🚫"
-
-            if user["blocked"]
-
-            else "✅"
-        )
-
-        text += (
-
-            f"{index}. {status} {name}\n"
-
-            f"ID: {tg_id}\n\n"
-        )
-
-        rows.append([
-
-            B(
-                f"{status} {name[:42]}",
-
-                callback_data=(
-                    f"admin_info_{tg_id}"
-                )
-            )
-        ])
-
-    if not users:
-
-        text += "لا توجد نتائج."
-
-    nav = []
-
-    if page > 0:
-
-        nav.append(
-
-            B(
-                "◀ السابق",
-
-                callback_data=(
-                    f"admin_page_{page - 1}"
-                )
-            )
-        )
-
-    if page < max_page:
-
-        nav.append(
-
-            B(
-                "التالي ▶",
-
-                callback_data=(
-                    f"admin_page_{page + 1}"
-                )
-            )
-        )
-
-    if nav:
-        rows.append(nav)
-
-    rows.extend([
-
-        [
-            B(
-                "🔎 البحث عن طالب",
-                callback_data="admin_search"
-            )
-        ],
-
-        [
-            B(
-                "🔄 عرض جميع الطلاب",
-                callback_data="admin_users"
-            )
-        ],
-
-        [
-            B(
-                "↩ لوحة التحكم",
-                callback_data="admin"
-            )
-        ],
-
-        back_button()
-    ])
-
-    await render(
-        context,
-        admin_id,
-        text,
-        K(rows)
-    )
-
-
-# ==========================================
-# INDIVIDUAL STUDENT SCREEN
-# ==========================================
-
-async def show_user_details(
-    context,
-    admin_id,
-    target_id
-):
-
-    require_admin(admin_id)
-
-    user = await asyncio.to_thread(
-
-        get_user_details,
+        get_users,
 
         admin_id,
 
-        target_id
-    )
+        search,
 
-    if not user:
-
-        await render(
-            context,
-            admin_id,
-            "لم يتم العثور على المستخدم.",
-            admin_back()
-        )
-
-        return
-
-    # Imported here to avoid circular imports.
-
-    from moderation import (
-        get_active_block,
-        format_duration
-    )
-
-    block = await asyncio.to_thread(
-        get_active_block,
-        target_id
-    )
-
-    status = (
-
-        "محظور 🚫"
-
-        if block
-
-        else "غير محظور ✅"
-    )
-
-    text = (
-        "👤 معلومات المستخدم\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"الاسم: {user['fullname'][:150]}\n\n"
-
-        f"Telegram ID: {target_id}\n\n"
-
-        f"الحالة: {status}\n\n"
-
-        f"📚 المحتوى المنجز: "
-        f"{user['completed']}\n\n"
-
-        f"⏱ ساعات الدراسة: "
-        f"{round(user['minutes'] / 60, 1)}\n\n"
-
-        f"🔔 إشعارات Moodle: "
-
-        f"{'مفعلة' if user['notifications'] else 'متوقفة'}"
-    )
-
-    if block:
-
-        remaining = format_duration(
-            block["remaining_seconds"]
-        )
-
-        text += (
-
-            "\n\n━━━━━━━━━━━━━━━━━━\n\n"
-
-            f"⏳ الحظر المتبقي: {remaining}\n\n"
-
-            f"📋 السبب: "
-            f"{block.get('reason') or 'غير محدد'}"
-        )
-
-        if block.get("expires_at"):
-
-            expiry = block[
-                "expires_at"
-            ].astimezone(
-                Config.TIMEZONE
-            )
-
-            text += (
-
-                "\n\n📅 انتهاء الحظر:\n"
-
-                f"{expiry:%d/%m/%Y - %H:%M:%S}"
-            )
-
-    rows = [
-
-        [
-            B(
-                "📨 إرسال رسالة",
-                callback_data=(
-                    f"admin_msg_{target_id}"
-                )
-            )
-        ]
-    ]
-
-    if not is_admin(target_id):
-
-        if block:
-
-            rows.extend([
-
-                [
-                    B(
-                        "⏱ تعديل مدة الحظر",
-
-                        callback_data=(
-                            f"admin_block_{target_id}"
-                        )
-                    )
-                ],
-
-                [
-                    B(
-                        "🔓 فك الحظر",
-
-                        callback_data=(
-                            f"admin_unblock_{target_id}"
-                        )
-                    )
-                ]
-            ])
-
-        else:
-
-            rows.append([
-
-                B(
-                    "🚫 حظر المستخدم",
-
-                    callback_data=(
-                        f"admin_block_{target_id}"
-                    )
-                )
-            ])
-
-        rows.append([
-
-            B(
-                "📋 سجل العقوبات",
-
-                callback_data=(
-                    f"mod_history_{target_id}"
-                )
-            )
-        ])
-
-    rows.extend([
-
-        [
-            B(
-                "🔄 تحديث معلومات المستخدم",
-
-                callback_data=(
-                    f"admin_info_{target_id}"
-                )
-            )
-        ],
-
-        [
-            B(
-                "↩ إدارة المستخدمين",
-                callback_data="admin_users"
-            )
-        ],
-
-        [
-            B(
-                "🛡 لوحة التحكم",
-                callback_data="admin"
-            )
-        ]
-    ])
-
-    await render(
-        context,
-        admin_id,
-        text,
-        K(rows)
-    )
-
-
-# ==========================================
-# STATISTICS SCREEN
-# ==========================================
-
-async def show_statistics(
-    context,
-    admin_id
-):
-
-    require_admin(admin_id)
-
-    stats = await asyncio.to_thread(
-
-        get_admin_stats,
-
-        admin_id
-    )
-
-    text = (
-        "📊 AZHAR ADMIN STATISTICS\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"👥 الطلاب: {stats['users']}\n\n"
-
-        f"🔔 مشتركو الإشعارات: "
-        f"{stats['subscribers']}\n\n"
-
-        f"🚫 الحظر النشط: "
-        f"{stats['blocked']}\n\n"
-
-        f"🔕 أوقفوا الإعلانات: "
-        f"{stats['opted_out']}\n\n"
-
-        f"🧠 طلبات AI اليوم: "
-        f"{stats['ai_used']}/"
-        f"{stats['ai_limit']}\n\n"
-
-        f"📝 الاختبارات التدريبية: "
-        f"{stats['quizzes']}\n\n"
-
-        f"📢 حملات الإرسال: "
-        f"{stats['campaigns']}\n\n"
-
-        f"✅ رسائل مقبولة للإرسال: "
-        f"{stats['delivered']}\n\n"
-
-        f"⚠️ فشل أو تخطي أو غير مؤكد: "
-        f"{stats['failed']}"
-    )
-
-    await render(
-        context,
-        admin_id,
-        text,
-
-        K([
-
-            [
-                B(
-                    "🔄 تحديث الإحصائيات",
-                    callback_data="admin_stats"
-                )
-            ],
-
-            [
-                B(
-                    "📊 نشاط المستخدمين",
-                    callback_data="admin_activity"
-                )
-            ],
-
-            [
-                B(
-                    "↩ لوحة التحكم",
-                    callback_data="admin"
-                )
-            ]
-        ])
-    )
-
-
-# ==========================================
-# AI ADMIN SCREEN
-# ==========================================
-
-async def show_ai_settings(
-    context,
-    admin_id
-):
-
-    require_admin(admin_id)
-
-    usage = await asyncio.to_thread(
-        global_usage
-    )
-
-    paused = await asyncio.to_thread(
-        ai_paused
-    )
-
-    configured = bool(
-
-        Config.AI_ENABLED
-
-        and Config.AI_API_KEY
-
-        and Config.AI_MODEL
-    )
-
-    text = (
-        "✨ AZHAR AI CONTROL\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"الإعداد الأساسي: "
-        f"{'مفعل' if configured else 'متوقف'}\n\n"
-
-        f"الإيقاف الإداري: "
-        f"{'مفعل' if paused else 'غير مفعل'}\n\n"
-
-        f"📊 الاستخدام اليوم: "
-        f"{usage['used']}/{usage['limit']}\n\n"
-
-        f"⏳ المتبقي: "
-        f"{usage['remaining']}\n\n"
-
-        f"👤 حد الطالب اليومي: "
-        f"{Config.AI_DAILY_LIMIT} طلب"
-    )
-
-    if not configured:
-
-        text += (
-            "\n\n⚠️ الذكاء الاصطناعي "
-            "غير مفعّل من إعدادات التشغيل."
-        )
-
-    await render(
-        context,
-        admin_id,
-        text,
-
-        K([
-
-            [
-                B(
-
-                    "▶️ إلغاء الإيقاف الإداري"
-                    if paused else
-                    "⏸ إيقاف AI إدارياً",
-
-                    callback_data=(
-
-                        "admin_ai_resume"
-
-                        if paused else
-
-                        "admin_ai_pause"
-                    )
-                )
-            ],
-
-            [
-                B(
-                    "🔄 تحديث",
-                    callback_data="admin_ai"
-                )
-            ],
-
-            [
-                B(
-                    "↩ لوحة التحكم",
-                    callback_data="admin"
-                )
-            ]
-        ])
-    )
-
-
-# ==========================================
-# MAINTENANCE SCREEN
-# ==========================================
-
-async def show_maintenance(
-    context,
-    admin_id
-):
-
-    require_admin(admin_id)
-
-    enabled = await asyncio.to_thread(
-        maintenance_enabled
-    )
-
-    text = (
-        "🛠 AZHAR MAINTENANCE\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"الحالة: "
-        f"{'مفعلة ✅' if enabled else 'متوقفة ❌'}\n\n"
-
-        "عند تفعيل وضع الصيانة، "
-        "يتم تقييد الوصول العادي للطلاب "
-        "مع استمرار وصول الإدارة.\n\n"
-
-        "يمكنك إلغاء وضع الصيانة "
-        "في أي وقت."
-    )
-
-    await render(
-        context,
-        admin_id,
-        text,
-
-        K([
-
-            [
-                B(
-
-                    "▶️ إلغاء وضع الصيانة"
-
-                    if enabled else
-
-                    "🛠 تفعيل وضع الصيانة",
-
-                    callback_data=(
-
-                        "admin_maintenance_off"
-
-                        if enabled else
-
-                        "admin_maintenance_ask"
-                    )
-                )
-            ],
-
-            [
-                B(
-                    "↩ لوحة التحكم",
-                    callback_data="admin"
-                )
-            ]
-        ])
-    )
-
-
-# ==========================================
-# SYSTEM STATUS
-# ==========================================
-
-async def show_system_status(
-    context,
-    admin_id
-):
-
-    require_admin(admin_id)
-
-    maintenance = await asyncio.to_thread(
-        maintenance_enabled
-    )
-
-    radar = await asyncio.to_thread(
-        radar_enabled
-    )
-
-    paused = await asyncio.to_thread(
-        ai_paused
-    )
-
-    ai_configured = bool(
-
-        Config.AI_ENABLED
-
-        and Config.AI_API_KEY
-
-        and Config.AI_MODEL
-    )
-
-    text = (
-        "⚡ AZHAR SYSTEM STATUS\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        "🤖 البوت: يستجيب ✅\n\n"
-
-        "🗄 قاعدة البيانات: تستجيب ✅\n\n"
-
-        f"🔔 RADAR: "
-        f"{'مفعّل' if radar and not maintenance else 'متوقف'}\n\n"
-
-        f"🛠 الصيانة: "
-        f"{'مفعلة' if maintenance else 'متوقفة'}\n\n"
-
-        f"✨ إعداد AI: "
-        f"{'مفعل' if ai_configured and not paused else 'متوقف'}\n\n"
-
-        f"📱 الإصدار: {Config.APP_VERSION}\n\n"
-
-        "لا يتضمن هذا الفحص اختباراً "
-        "مباشراً لاتصال Moodle أو مزود AI."
-    )
-
-    await render(
-        context,
-        admin_id,
-        text,
-
-        K([
-
-            [
-                B(
-                    "🔄 تحديث الحالة",
-                    callback_data="admin_status"
-                )
-            ],
-
-            [
-                B(
-                    "↩ لوحة التحكم",
-                    callback_data="admin"
-                )
-            ]
-        ])
-    )
-
-
-# ==========================================
-# ADMIN CALLBACK ROUTER
-# ==========================================
-
-async def handle_admin_callback(
-    update,
-    context
-):
-
-    query = update.callback_query
-
-    if not query:
-        return False
-
-    if not authorized(update):
-
-        await query.answer(
-            "غير مصرح لك.",
-            show_alert=True
-        )
-
-        return False
-
-    admin_id = update.effective_user.id
-
-    data = query.data or ""
-
-    context.user_data.pop(
-        "admin_step",
-        None
-    )
-
-    await query.answer()
-
-    if data == "admin":
-
-        await show_admin(
-            context,
-            admin_id
-        )
-
-    elif data == "admin_users":
-
-        context.user_data[
-            "admin_search"
-        ] = ""
-
-        await show_users(
-            context,
-            admin_id
-        )
-
-    elif data.startswith("admin_page_"):
-
-        page = int(
-
-            data.removeprefix(
-                "admin_page_"
-            )
-        )
-
-        await show_users(
-            context,
-            admin_id,
-            page
-        )
-
-    elif data == "admin_search":
-
-        context.user_data[
-            "admin_step"
-        ] = "search"
-
-        await render(
-            context,
-            admin_id,
-            (
-                "🔎 البحث عن طالب\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "أرسل اسم الطالب "
-                "أو Telegram ID."
-            ),
-
-            K([
-
-                [
-                    B(
-                        "↩ إدارة المستخدمين",
-                        callback_data="admin_users"
-                    )
-                ],
-
-                [
-                    B(
-                        "🛡 لوحة التحكم",
-                        callback_data="admin"
-                    )
-                ]
-            ])
-        )
-
-    elif data.startswith("admin_info_"):
-
-        target_id = int(
-
-            data.removeprefix(
-                "admin_info_"
-            )
-        )
-
-        await show_user_details(
-            context,
-            admin_id,
-            target_id
-        )
-
-    elif data == "admin_stats":
-
-        await show_statistics(
-            context,
-            admin_id
-        )
-
-    elif data == "admin_ai":
-
-        await show_ai_settings(
-            context,
-            admin_id
-        )
-
-    elif data in (
-
-        "admin_ai_pause",
-
-        "admin_ai_resume"
-    ):
-
-        await asyncio.to_thread(
-
-            set_setting,
-
-            admin_id,
-
-            "ai_paused",
-
-            "1" if data.endswith("pause")
-            else "0"
-        )
-
-        await show_ai_settings(
-            context,
-            admin_id
-        )
-
-    elif data == "admin_maintenance":
-
-        await show_maintenance(
-            context,
-            admin_id
-        )
-
-    elif data == "admin_maintenance_ask":
-
-        await render(
-            context,
-            admin_id,
-            (
-                "⚠️ تأكيد وضع الصيانة\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-
-                "سيتم تقييد الوصول العادي "
-                "لجميع الطلاب.\n\n"
-
-                "هل تريد المتابعة؟"
-            ),
-
-            K([
-
-                [
-                    B(
-                        "✅ تأكيد التفعيل",
-                        callback_data=(
-                            "admin_maintenance_on"
-                        )
-                    )
-                ],
-
-                [
-                    B(
-                        "❌ إلغاء",
-                        callback_data=(
-                            "admin_maintenance"
-                        )
-                    )
-                ]
-            ])
-        )
-
-    elif data in (
-
-        "admin_maintenance_on",
-
-        "admin_maintenance_off"
-    ):
-
-        await asyncio.to_thread(
-
-            set_setting,
-
-            admin_id,
-
-            "maintenance",
-
-            "1" if data.endswith("_on")
-            else "0"
-        )
-
-        await show_maintenance(
-            context,
-            admin_id
-        )
-
-    elif data == "admin_status":
-
-        await show_system_status(
-            context,
-            admin_id
-        )
-
-    else:
-
-        await render(
-            context,
-            admin_id,
-            "هذه العملية غير متاحة.",
-            admin_back()
-        )
-
-    return True
-
-
-# ==========================================
-# ADMIN TEXT INPUT
-# ==========================================
-
-async def handle_admin_message(
-    update,
-    context
-):
-
-    if not authorized(update):
-        return False
-
-    if not update.message:
-        return False
-
-    admin_id = update.effective_user.id
-
-    step = context.user_data.get(
-        "admin_step"
-    )
-
-    if step != "search":
-        return False
-
-    if not update.message.text:
-
-        await render(
-            context,
-            admin_id,
-            "⚠️ أرسل اسم الطالب أو رقمه كنص.",
-            admin_back()
-        )
-
-        return True
-
-    search = (
-
-        update.message.text.strip()[:100]
-    )
-
-    context.user_data[
-        "admin_search"
-    ] = search
-
-    context.user_data.pop(
-        "admin_step",
-        None
-    )
-
-    try:
-
-        await delete_input(
-            update,
-            context
-        )
-
-    except Exception:
-
-        logger.warning(
-            "Unable to delete admin input"
-        )
-
-    await show_users(
-        context,
-        admin_id
-    )
-
-    return True
-    # ==========================================
-# AZHAR ADVANCED ADMIN
-# ==========================================
-
-import secrets
-import account_control as ac
-import support
-
-from database import _delete_user_data
-
-_previous_admin_callback = handle_admin_callback
-_previous_admin_message = handle_admin_message
-
-ADMIN_PAGE_SIZE = 10
-
-
-# ==========================================
-# ADMIN DASHBOARD
-# ==========================================
-
-async def show_admin(context, admin_id):
-
-    require_admin(admin_id)
-
-    context.user_data.pop("admin_step", None)
-    context.user_data.pop("admin_draft", None)
-
-    stats = await asyncio.to_thread(
-        get_admin_stats,
-        admin_id
-    )
-
-    support_stats = await asyncio.to_thread(
-        support.get_support_stats,
-        admin_id
-    )
-
-    text = (
-        "🛡 لوحة الإدارة\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"👥 الطلاب المسجلون: {stats['users']}\n\n"
-        f"🚫 حظر تيليجرام: {stats['blocked']}\n\n"
-        f"📩 طلبات دعم جديدة: {support_stats['open']}\n\n"
-        "اختر القسم المطلوب."
-    )
-
-    await render(
-        context,
-        admin_id,
-        text,
-        K([
-            [
-                B(
-                    "👥 إدارة الطلاب",
-                    callback_data="admin_users"
-                )
-            ],
-            [
-                B(
-                    "🔎 البحث عن طالب",
-                    callback_data="admin_search"
-                )
-            ],
-            [
-                B(
-                    f"🎧 الدعم ({support_stats['open']})",
-                    callback_data="asup_menu"
-                )
-            ],
-            [
-                B(
-                    "📢 إرسال الرسائل",
-                    callback_data="admin_broadcast"
-                )
-            ],
-            [
-                B(
-                    "🚫 حظر الحسابات والربط",
-                    callback_data="mod_ac_list_0"
-                )
-            ],
-            [
-                B(
-                    "📊 الإحصائيات",
-                    callback_data="admin_stats"
-                ),
-                B(
-                    "📈 نشاط الطلاب",
-                    callback_data="admin_activity"
-                )
-            ],
-            [
-                B(
-                    "📋 سجل الإرسال",
-                    callback_data="admin_history"
-                )
-            ],
-            [
-                B(
-                    "⚙️ إدارة الخصائص",
-                    callback_data="admin_features"
-                )
-            ],
-            [
-                B(
-                    "🛠 الصيانة",
-                    callback_data="admin_maintenance"
-                ),
-                B(
-                    "⚡ حالة النظام",
-                    callback_data="admin_status"
-                )
-            ],
-            [
-                B(
-                    "⚠️ سجل الأخطاء",
-                    callback_data="admin_errors"
-                )
-            ],
-            [
-                B(
-                    "🏠 الرئيسية",
-                    callback_data="home"
-                )
-            ]
-        ])
-    )
-
-
-# ==========================================
-# ADVANCED USER SEARCH
-# ==========================================
-
-def get_users(admin_id, search="", page=0):
-
-    students, total, page, maximum = (
-        ac.search_students(
-            admin_id,
-            search,
-            page
-        )
-    )
-
-    for student in students:
-
-        student["blocked"] = any([
-            student["telegram_blocked"],
-            student["moodle_blocked"],
-            student["pair_blocked"]
-        ])
-
-    return students, total, page, maximum
-
-
-async def show_users(
-    context,
-    admin_id,
-    page=0
-):
-
-    require_admin(admin_id)
-
-    search = context.user_data.get(
-        "admin_search", ""
-    )
-
-    users, total, page, maximum = (
-        await asyncio.to_thread(
-            get_users,
-            admin_id,
-            search,
-            page
-        )
+        page
     )
 
     text = (
         "👥 إدارة الطلاب\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
+
         f"عدد النتائج: {total}\n"
+
         f"الصفحة: {page + 1}/{maximum + 1}\n\n"
     )
 
     if search:
 
-        text += f"🔎 البحث: {search[:100]}\n\n"
+        text += (
+            f"🔎 البحث: {short(search)}\n\n"
+        )
 
     rows = []
 
-    for user in users:
+    for student in users:
 
-        name = str(
-            user["fullname"] or "طالب"
-        )[:70]
+        name = short(
+
+            student.get("fullname") or "طالب",
+
+            70
+        )
 
         number = (
-            user["university_number"]
+
+            student.get("university_number")
+
             or "غير متوفر"
         )
 
         status = (
-            "🚫" if user["blocked"]
+
+            "🚫"
+
+            if student["blocked"]
+
             else "🟢"
         )
 
         text += (
+
             f"{status} {name}\n"
-            f"🎓 {number}\n\n"
+
+            f"🎓 {short(number, 50)}\n\n"
         )
 
         rows.append([
-            B(
-                f"{status} {name[:45]}",
-                callback_data=(
-                    f"admin_info_{user['telegram_id']}"
-                )
+
+            btn(
+
+                f"{status} {name[:40]}",
+
+                f"admin_info_{student['telegram_id']}"
             )
         ])
 
@@ -2010,124 +1767,49 @@ async def show_users(
 
         text += "لا توجد نتائج."
 
-    nav = []
+    rows.extend(
 
-    if page > 0:
+        kb.pagination(
 
-        nav.append(
-            B(
-                "◀ السابق",
-                callback_data=(
-                    f"admin_page_{page - 1}"
-                )
-            )
+            page,
+
+            maximum,
+
+            "admin_page_"
         )
-
-    if page < maximum:
-
-        nav.append(
-            B(
-                "التالي ▶",
-                callback_data=(
-                    f"admin_page_{page + 1}"
-                )
-            )
-        )
-
-    if nav:
-        rows.append(nav)
+    )
 
     rows.extend([
+
         [
-            B(
-                "🔎 البحث",
-                callback_data="admin_search"
-            ),
-            B(
-                "🔄 عرض الجميع",
-                callback_data="admin_users"
-            )
+            btn("🔎 البحث", "admin_search"),
+
+            btn("🔄 عرض الجميع", "admin_users")
         ],
+
         [
-            B(
-                "↩ لوحة الإدارة",
-                callback_data="admin"
+            btn(
+                "↩ مركز التحكم",
+                "admin"
             )
         ]
     ])
 
     await render(
+
         context,
+
         admin_id,
+
         text,
+
         K(rows)
     )
 
 
 # ==========================================
-# STUDENT INFORMATION
+# STUDENT DETAILS SCREEN
 # ==========================================
-
-def get_advanced_user_details(
-    admin_id,
-    target_id
-):
-
-    require_admin(admin_id)
-
-    student = ac.get_student(
-        admin_id,
-        target_id
-    )
-
-    if not student:
-        return None
-
-    old_details = get_user_details(
-        admin_id,
-        target_id
-    ) or {}
-
-    student.update(old_details)
-
-    from moderation import get_active_block
-
-    student["telegram_block"] = (
-        get_active_block(target_id)
-    )
-
-    restrictions = ac.get_active_restrictions(
-        admin_id,
-        student["moodle_id"]
-    )
-
-    student["restrictions"] = [
-        item for item in restrictions
-
-        if item["scope"] == "moodle"
-
-        or (
-            item["scope"] == "pair"
-            and item["telegram_id"] == target_id
-        )
-    ]
-
-    with database() as cur:
-
-        cur.execute("""
-            SELECT COUNT(*) AS total
-
-            FROM support_tickets
-
-            WHERE telegram_id = %s
-        """, (target_id,))
-
-        student["tickets"] = (
-            cur.fetchone()["total"]
-        )
-
-    return student
-
 
 async def show_user_details(
     context,
@@ -2137,18 +1819,25 @@ async def show_user_details(
 
     require_admin(admin_id)
 
-    student = await asyncio.to_thread(
+    student = await bg(
+
         get_advanced_user_details,
+
         admin_id,
+
         target_id
     )
 
     if not student:
 
         await render(
+
             context,
+
             admin_id,
-            "الحساب غير موجود.",
+
+            "الحساب غير موجود أو غير مرتبط.",
+
             admin_back()
         )
 
@@ -2159,178 +1848,850 @@ async def show_user_details(
     )
 
     number = (
+
         student.get("university_number")
+
         or "غير متوفر"
     )
+
+    usage = student[
+        "ai_usage"
+    ]
 
     text = (
         "👤 معلومات الطالب\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"الاسم: {student['fullname'][:150]}\n\n"
+        f"الاسم: {short(student['fullname'], 150)}\n\n"
 
-        f"الرقم الجامعي: {number}\n\n"
+        f"🎓 الرقم الجامعي: {short(number, 50)}\n\n"
 
-        f"Telegram ID: {target_id}\n\n"
+        f"Telegram ID: {target_id}\n"
+
+        f"Moodle ID: {student['moodle_id']}\n\n"
 
         f"المستخدم: "
         f"{'@' + username if username else 'غير متوفر'}\n\n"
 
+        f"🔔 الإشعارات: "
+        f"{state_label(bool(student['notifications']))}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
         f"📚 المحتوى المنجز: "
-        f"{student.get('completed', 0)}\n\n"
+        f"{student['completed']}\n"
 
         f"⏱ ساعات الدراسة: "
-        f"{round(student.get('minutes', 0) / 60, 1)}\n\n"
+        f"{round(student['minutes'] / 60, 1)}\n"
+
+        f"📋 المهام المتبقية: "
+        f"{student['pending_tasks']}\n"
+
+        f"🧠 البطاقات: "
+        f"{student['flashcards']}\n"
+
+        f"📝 الاختبارات التدريبية: "
+        f"{student['quizzes']}\n"
+
+        f"✨ استخدام AI اليوم: "
+        f"{usage['used']}/{usage['limit']}\n"
 
         f"📩 طلبات الدعم: "
         f"{student['tickets']}\n\n"
 
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        "حالة الحظر:\n\n"
+        "🔒 حالة الحظر:\n\n"
     )
 
-    tg_block = student["telegram_block"]
+    tg_block = student[
+        "telegram_block"
+    ]
 
     text += (
+
         "تيليجرام: "
+
         + (
+
             "محظور 🚫"
+
             if tg_block
+
             else "غير محظور ✅"
         )
+
         + "\n\n"
     )
 
-    restrictions = student["restrictions"]
-
     for scope, label in (
+
         ("moodle", "الحساب الجامعي"),
+
         ("pair", "الربط بين الحسابين")
     ):
 
         restriction = next(
+
             (
-                item for item in restrictions
+
+                item
+
+                for item in student["restrictions"]
+
                 if item["scope"] == scope
             ),
+
             None
         )
 
         if restriction:
 
+            remaining = ac.format_remaining(
+
+                restriction["expires_at"]
+            )
+
             text += (
+
                 f"{label}: محظور 🚫\n"
 
-                f"المدة: "
-                f"{ac.format_remaining(restriction['expires_at'])}\n\n"
+                f"المدة: {remaining}\n\n"
             )
 
         else:
 
             text += (
+
                 f"{label}: غير محظور ✅\n\n"
             )
 
     rows = [
+
         [
-            B(
+            btn(
                 "💬 إرسال رسالة",
-                callback_data=(
-                    f"admin_msg_{target_id}"
-                )
+                f"admin_msg_{target_id}"
             )
         ]
     ]
 
-    if username:
+    if (
 
-        import re
+        username
 
-        if re.fullmatch(
+        and re.fullmatch(
+
             r"[A-Za-z0-9_]{5,32}",
-            username
-        ):
 
-            rows.append([
-                B(
-                    "📱 التواصل عبر تيليجرام",
-                    url=f"https://t.me/{username}"
-                )
-            ])
+            username
+        )
+    ):
+
+        rows.append([
+
+            B(
+
+                "📱 التواصل عبر تيليجرام",
+
+                url=f"https://t.me/{username}"
+            )
+        ])
 
     if not is_admin(target_id):
 
         rows.extend([
+
             [
-                B(
+                btn(
+
                     "🚫 إدارة الحظر",
-                    callback_data=(
-                        f"mod_ac_pick_{target_id}"
-                    )
+
+                    f"mod_ac_pick_{target_id}"
                 )
             ],
+
             [
-                B(
-                    "🔓 فك ربط الحساب",
-                    callback_data=(
-                        f"admin_ac_unlink_{target_id}"
-                    )
+                btn(
+
+                    "🔓 فك الربط الإداري",
+
+                    f"admin_ac_unlink_{target_id}"
                 )
             ]
         ])
 
     rows.extend([
+
         [
-            B(
-                f"📩 طلبات الدعم ({student['tickets']})",
-                callback_data=(
-                    f"admin_ac_tickets_{target_id}"
-                )
+            btn(
+
+                f"🎧 طلبات الدعم ({student['tickets']})",
+
+                f"admin_ac_tickets_{target_id}"
             )
         ],
+
         [
-            B(
+            btn(
+
                 "📋 سجل حظر تيليجرام",
-                callback_data=(
-                    f"mod_history_{target_id}"
-                )
+
+                f"mod_history_{target_id}"
             )
         ],
+
         [
-            B(
+            btn(
+
                 "📂 سجل حظر الحساب الجامعي",
-                callback_data=(
-                    f"mod_ac_history_{student['moodle_id']}"
-                )
+
+                f"mod_ac_history_{student['moodle_id']}"
             )
         ],
+
         [
-            B(
+            btn(
+
                 "🔄 تحديث",
-                callback_data=(
-                    f"admin_info_{target_id}"
-                )
+
+                f"admin_info_{target_id}"
             )
         ],
+
         [
-            B(
+            btn(
+
                 "↩ إدارة الطلاب",
-                callback_data="admin_users"
+
+                "admin_users"
             )
         ],
+
         [
-            B(
-                "🛡 لوحة الإدارة",
-                callback_data="admin"
+            btn(
+
+                "🛡 مركز التحكم",
+
+                "admin"
             )
         ]
     ])
 
     await render(
+
         context,
+
         admin_id,
+
         text,
+
+        K(rows)
+    )
+
+
+# ==========================================
+# ADMIN STATISTICS SCREEN
+# ==========================================
+
+async def show_statistics(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    stats = await bg(
+
+        get_admin_stats,
+
+        admin_id
+    )
+
+    text = (
+        "📊 AZHAR STATISTICS\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "👥 المستخدمون\n\n"
+
+        f"المسجلون: {stats['users']}\n"
+
+        f"مشتركو الإشعارات: {stats['subscribers']}\n"
+
+        f"أوقفوا الإعلانات: {stats['opted_out']}\n"
+
+        f"حظر تيليجرام: {stats['blocked']}\n"
+
+        f"قيود الحسابات: {stats['restrictions']}\n\n"
+
+        "📚 الدراسة\n\n"
+
+        f"ساعات الدراسة المسجلة: "
+        f"{round(stats['study_minutes'] / 60, 1)}\n"
+
+        f"المهام: {stats['tasks']}\n"
+
+        f"المهام المكتملة: {stats['completed_tasks']}\n"
+
+        f"البطاقات التعليمية: {stats['flashcards']}\n"
+
+        f"الاختبارات التدريبية: {stats['quizzes']}\n\n"
+
+        "✨ الذكاء الاصطناعي\n\n"
+
+        f"طلبات اليوم: "
+        f"{stats['ai_used']}/{stats['ai_limit']}\n\n"
+
+        "📢 المراسلات\n\n"
+
+        f"الحملات: {stats['campaigns']}\n"
+
+        f"الرسائل المقبولة للإرسال: {stats['delivered']}\n"
+
+        f"الفشل أو التخطي أو غير المؤكد: {stats['failed']}\n\n"
+
+        "🎧 الدعم\n\n"
+
+        f"جميع الطلبات: {stats['tickets']}\n"
+
+        f"الطلبات الجديدة: {stats['new_tickets']}"
+    )
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
+        K([
+
+            [
+                btn(
+                    "🔄 تحديث",
+                    "admin_stats"
+                )
+            ],
+
+            [
+                btn(
+                    "📈 نشاط الطلاب",
+                    "admin_activity"
+                )
+            ],
+
+            [
+                btn(
+                    "↩ مركز التحكم",
+                    "admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# AI SETTINGS
+# ==========================================
+
+async def show_ai_settings(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    usage = await bg(
+        global_usage
+    )
+
+    paused = await bg(
+        ai_paused
+    )
+
+    features = await bg(
+        get_features
+    )
+
+    caps = ai.capabilities()
+
+    active = bool(
+
+        caps["enabled"]
+
+        and not paused
+
+        and features.get("ai", True)
+    )
+
+    text = (
+        "✨ AZHAR INTELLIGENCE CONTROL\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الخدمة: {state_label(active)}\n\n"
+
+        f"إعداد Render: "
+        f"{'مكتمل' if caps['enabled'] else 'غير مكتمل أو متوقف'}\n"
+
+        f"الإيقاف الإداري: "
+        f"{'نعم' if paused else 'لا'}\n"
+
+        f"مفتاح الخاصية: "
+        f"{state_label(features.get('ai', True))}\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"📊 طلبات اليوم: "
+        f"{usage['used']}/{usage['limit']}\n"
+
+        f"⏳ المتبقي: "
+        f"{usage['remaining']}\n"
+
+        f"👤 حد الطالب اليومي: "
+        f"{Config.AI_DAILY_LIMIT} طلب\n\n"
+
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"💬 نموذج النصوص:\n"
+
+        f"{short(caps['text_model'], 100) or 'غير محدد'}\n\n"
+
+        f"📷 نموذج الصور:\n"
+
+        f"{short(caps['vision_model'], 100) or 'غير محدد'}\n\n"
+
+        f"🎙 نموذج الصوت:\n"
+
+        f"{short(caps['audio_model'], 100) or 'غير محدد'}"
+    )
+
+    if not caps["enabled"]:
+
+        text += (
+
+            "\n\n⚠️ تشغيل الخدمة يحتاج إلى إعداد "
+            "المتغيرات المطلوبة في Render."
+        )
+
+    rows = [
+
+        [
+            btn(
+
+                "▶️ إلغاء الإيقاف الإداري"
+
+                if paused
+
+                else "⏸ إيقاف AI إدارياً",
+
+                "admin_ai_resume"
+
+                if paused
+
+                else "admin_ai_pause"
+            )
+        ],
+
+        [
+            btn(
+
+                "⚙️ إدارة خصائص الذكاء الاصطناعي",
+
+                "admin_features_page_1"
+            )
+        ],
+
+        [
+            btn(
+
+                "🔄 تحديث",
+
+                "admin_ai"
+            )
+        ],
+
+        [
+            btn(
+
+                "↩ مركز التحكم",
+
+                "admin"
+            )
+        ]
+    ]
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
+        K(rows)
+    )
+
+
+# ==========================================
+# MAINTENANCE MODE
+# ==========================================
+
+async def show_maintenance(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    enabled = await bg(
+        maintenance_enabled
+    )
+
+    text = (
+        "🛠 وضع الصيانة\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الحالة: {state_label(enabled)}\n\n"
+
+        "عند تفعيل الصيانة يتم تقييد "
+        "الاستخدام العادي للطلاب، مع استمرار "
+        "وصول الإدارة.\n\n"
+
+        "تبقى البيانات محفوظة، ويمكن "
+        "إلغاء الصيانة في أي وقت."
+    )
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
+        K([
+
+            [
+                btn(
+
+                    "▶️ إلغاء وضع الصيانة"
+
+                    if enabled
+
+                    else "🛠 تفعيل وضع الصيانة",
+
+                    "admin_maintenance_off"
+
+                    if enabled
+
+                    else "admin_maintenance_ask"
+                )
+            ],
+
+            [
+                btn(
+                    "↩ مركز التحكم",
+                    "admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# SYSTEM STATUS
+# ==========================================
+
+def get_system_status(admin_id):
+
+    require_admin(admin_id)
+
+    with database() as cur:
+
+        cur.execute(
+            "SELECT 1 AS ready"
+        )
+
+        ready = (
+            cur.fetchone()["ready"] == 1
+        )
+
+    maintenance = maintenance_enabled()
+
+    radar = radar_enabled()
+
+    features = get_effective_features()
+
+    return {
+
+        "database": ready,
+
+        "maintenance": maintenance,
+
+        "radar": radar and not maintenance,
+
+        "ai": features["ai"],
+
+        "vision": (
+            features["ai"]
+            and features.get("ai_image")
+            and ai.vision_available()
+        ),
+
+        "audio": (
+            features["ai"]
+            and features.get("ai_voice")
+            and ai.audio_available()
+        )
+    }
+
+
+async def show_system_status(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    status = await bg(
+
+        get_system_status,
+
+        admin_id
+    )
+
+    text = (
+        "⚡ AZHAR SYSTEM STATUS\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "🤖 البوت: يستجيب ✅\n\n"
+
+        f"🗄 قاعدة البيانات: "
+        f"{'تستجيب ✅' if status['database'] else 'غير متاحة'}\n\n"
+
+        f"🔔 رادار Moodle: "
+        f"{state_label(status['radar'])}\n\n"
+
+        f"🛠 الصيانة: "
+        f"{state_label(status['maintenance'])}\n\n"
+
+        f"✨ إعداد AI: "
+        f"{state_label(status['ai'])}\n\n"
+
+        f"📷 إعداد تحليل الصور: "
+        f"{state_label(status['vision'])}\n\n"
+
+        f"🎙 إعداد الصوت: "
+        f"{state_label(status['audio'])}\n\n"
+
+        f"📱 الإصدار المستهدف: {VERSION}\n\n"
+
+        "لا يتضمن هذا الفحص اختبار اتصال "
+        "مباشر بخوادم Moodle أو Groq."
+    )
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
+        K([
+
+            [
+                btn(
+                    "🔄 تحديث الحالة",
+                    "admin_status"
+                )
+            ],
+
+            [
+                btn(
+                    "⚠️ سجل الأخطاء",
+                    "admin_errors"
+                )
+            ],
+
+            [
+                btn(
+                    "↩ مركز التحكم",
+                    "admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# AUDIT HISTORY
+# ==========================================
+
+def get_audit_history(
+    admin_id,
+    page=0
+):
+
+    require_admin(admin_id)
+
+    page = max(
+        0,
+        int(page)
+    )
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT COUNT(*) AS total
+
+            FROM admin_audit
+        """)
+
+        total = cur.fetchone()[
+            "total"
+        ]
+
+        maximum = max(
+
+            0,
+
+            (total - 1) // AUDIT_PAGE_SIZE
+        )
+
+        page = min(
+            page,
+            maximum
+        )
+
+        cur.execute("""
+            SELECT *
+
+            FROM admin_audit
+
+            ORDER BY created_at DESC, id DESC
+
+            LIMIT %s
+
+            OFFSET %s
+        """, (
+
+            AUDIT_PAGE_SIZE,
+
+            page * AUDIT_PAGE_SIZE
+        ))
+
+        rows = [
+
+            dict(row)
+
+            for row in cur.fetchall()
+        ]
+
+    return (
+        rows,
+        total,
+        page,
+        maximum
+    )
+
+
+async def show_audit_history(
+    context,
+    admin_id,
+    page=0
+):
+
+    require_admin(admin_id)
+
+    history, total, page, maximum = await bg(
+
+        get_audit_history,
+
+        admin_id,
+
+        page
+    )
+
+    labels = {
+
+        "feature_changed": "تغيير خاصية",
+
+        "setting_changed": "تغيير إعداد",
+
+        "radar_setting_changed": "تغيير الرادار",
+
+        "admin_unlink": "فك ربط إداري"
+    }
+
+    text = (
+        "🗂 سجل عمليات الإدارة\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"عدد العمليات: {total}\n"
+
+        f"الصفحة: {page + 1}/{maximum + 1}\n\n"
+    )
+
+    for item in history:
+
+        action = labels.get(
+
+            item["action"],
+
+            item["action"]
+        )
+
+        text += (
+
+            f"📌 {short(action, 100)}\n"
+
+            f"👤 الإدارة: {item['admin_id']}\n"
+
+            f"📅 {format_date(item['created_at'])}\n"
+
+            f"{short(item['details'], 150)}\n\n"
+        )
+
+    if not history:
+
+        text += "لا توجد عمليات مسجلة."
+
+    rows = kb.pagination(
+
+        page,
+
+        maximum,
+
+        "admin_audit_"
+    )
+
+    rows.extend([
+
+        [
+            btn(
+                "🔄 تحديث",
+                "admin_audit_0"
+            )
+        ],
+
+        [
+            btn(
+                "↩ مركز التحكم",
+                "admin"
+            )
+        ]
+    ])
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        text,
+
         K(rows)
     )
 
@@ -2346,6 +2707,8 @@ def admin_unlink_account(
 ):
 
     require_admin(admin_id)
+
+    target_id = int(target_id)
 
     if is_admin(target_id):
 
@@ -2363,9 +2726,13 @@ def admin_unlink_account(
 
         cur.execute("""
             SELECT
+
                 telegram_id,
+
                 moodle_id,
+
                 fullname,
+
                 university_number
 
             FROM users
@@ -2378,43 +2745,47 @@ def admin_unlink_account(
         student = cur.fetchone()
 
         if not student:
+
             return None
 
         if (
-            student["moodle_id"]
-            != expected_moodle_id
+
+            int(student["moodle_id"])
+
+            != int(expected_moodle_id)
         ):
 
             raise ValueError(
+
                 "تم تغيير ربط الحساب. "
+
                 "افتح معلومات الطالب مجدداً."
             )
 
         student = dict(student)
 
         _delete_user_data(
+
             cur,
+
             target_id
         )
 
-        cur.execute("""
-            INSERT INTO admin_audit (
-                admin_id,
-                action,
-                details,
-                created_at
-            )
+        audit_locked(
 
-            VALUES (%s, %s, %s, %s)
-        """, (
+            cur,
+
             admin_id,
+
             "admin_unlink",
+
             (
+
                 f"telegram_id={target_id};"
+
                 f"moodle_id={expected_moodle_id}"
-            ),
-            int(time.time())
-        ))
+            )
+        )
 
     return student
 
@@ -2434,38 +2805,56 @@ async def ask_admin_unlink(
     if is_admin(target_id):
 
         await render(
+
             context,
+
             admin_id,
+
             "لا يمكن فك ربط حساب الإدارة.",
+
             admin_back()
         )
 
         return
 
-    student = await asyncio.to_thread(
+    student = await bg(
+
         ac.get_student,
+
         admin_id,
+
         target_id
     )
 
     if not student:
 
         await render(
+
             context,
+
             admin_id,
+
             "الحساب غير موجود.",
+
             admin_back()
         )
 
         return
 
-    nonce = secrets.token_hex(6)
+    nonce = secrets.token_hex(8)
 
-    context.user_data["admin_draft"] = {
+    context.user_data[
+        "admin_draft"
+    ] = {
+
         "action": "unlink",
+
         "target_id": target_id,
+
         "moodle_id": student["moodle_id"],
+
         "nonce": nonce,
+
         "created": time.monotonic()
     }
 
@@ -2473,16 +2862,15 @@ async def ask_admin_unlink(
         "⚠️ فك ربط الحساب\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
-        f"الطالب: {student['fullname'][:150]}\n\n"
+        f"الطالب: {short(student['fullname'], 150)}\n\n"
 
         f"الرقم الجامعي: "
         f"{student.get('university_number') or 'غير متوفر'}\n\n"
 
         "سيتم حذف جلسة الربط والبيانات "
-        "الدراسية المرتبطة بها.\n\n"
+        "الدراسية المرتبطة بالحساب.\n\n"
 
-        "سيصبح الحساب الجامعي متاحاً "
-        "للربط مجدداً إذا لم يكن محظوراً.\n\n"
+        "سيتم الاحتفاظ بطلبات الدعم وسجلات الإدارة.\n\n"
 
         "إذا كان الحساب مسروقاً، طبّق حظر "
         "الربط بين الحسابين أولاً.\n\n"
@@ -2491,24 +2879,30 @@ async def ask_admin_unlink(
     )
 
     await render(
+
         context,
+
         admin_id,
+
         text,
+
         K([
+
             [
-                B(
+                btn(
+
                     "✅ تأكيد فك الربط",
-                    callback_data=(
-                        f"admin_ac_do_{nonce}"
-                    )
+
+                    f"admin_ac_do_{nonce}"
                 )
             ],
+
             [
-                B(
+                btn(
+
                     "❌ إلغاء",
-                    callback_data=(
-                        f"admin_info_{target_id}"
-                    )
+
+                    f"admin_info_{target_id}"
                 )
             ]
         ])
@@ -2527,52 +2921,75 @@ async def confirm_admin_unlink(
         "admin_draft"
     )
 
-    if not draft:
-        return
-
     if (
-        draft.get("action") != "unlink"
+
+        not draft
+
+        or draft.get("action") != "unlink"
+
         or draft.get("nonce") != nonce
     ):
-        return
-
-    if (
-        time.monotonic()
-        - draft["created"] > 300
-    ):
-
-        context.user_data.pop(
-            "admin_draft", None
-        )
 
         await render(
+
             context,
+
             admin_id,
-            "انتهت مهلة التأكيد.",
+
+            "طلب التأكيد غير صالح أو انتهت مهلته.",
+
             admin_back()
         )
 
         return
 
-    context.user_data.pop(
-        "admin_draft", None
-    )
+    if (
+
+        time.monotonic()
+
+        - draft["created"] > 300
+    ):
+
+        clear_admin_flow(context)
+
+        await render(
+
+            context,
+
+            admin_id,
+
+            "انتهت مهلة التأكيد.",
+
+            admin_back()
+        )
+
+        return
+
+    clear_admin_flow(context)
 
     try:
 
-        student = await asyncio.to_thread(
+        student = await bg(
+
             admin_unlink_account,
+
             admin_id,
+
             draft["target_id"],
+
             draft["moodle_id"]
         )
 
     except ValueError as error:
 
         await render(
+
             context,
+
             admin_id,
+
             f"⚠️ {error}",
+
             admin_back()
         )
 
@@ -2581,17 +2998,21 @@ async def confirm_admin_unlink(
     if not student:
 
         await render(
+
             context,
+
             admin_id,
+
             "الحساب غير مرتبط حالياً.",
+
             admin_back()
         )
 
         return
 
-    target_id = draft["target_id"]
-
-    # Invalidate the student's temporary cache.
+    target_id = draft[
+        "target_id"
+    ]
 
     student_data = (
         context.application.user_data.get(
@@ -2601,58 +3022,165 @@ async def confirm_admin_unlink(
 
     if student_data is not None:
 
-        student_data.pop(
-            "moodle_cache", None
-        )
+        for key in tuple(student_data.keys()):
+
+            if (
+
+                key == "moodle_cache"
+
+                or key.startswith("study_")
+
+                or key.startswith("ai_")
+
+                or key.startswith("exam_")
+
+                or key.startswith("link_")
+
+                or key == "unlink_confirmation"
+            ):
+
+                student_data.pop(
+                    key,
+                    None
+                )
 
     delivered = True
 
     try:
 
-        await context.bot.send_message(
-            chat_id=target_id,
-            text=(
+        await reset_interface(
+
+            context,
+
+            target_id
+        )
+
+    except Exception as error:
+
+        logger.warning(
+
+            "Admin unlink UI reset: %s",
+
+            type(error).__name__
+        )
+
+    try:
+
+        await send_independent_message(
+
+            context,
+
+            target_id,
+
+            (
+
                 "🔓 تم فك ربط حسابك الجامعي "
                 "بواسطة الإدارة.\n\n"
 
                 "يمكنك التواصل مع الدعم "
                 "للاستفسار."
             ),
-            reply_markup=K([
+
+            keyboard=K([
+
                 [
-                    B(
+                    btn(
+
                         "🎧 الدعم والمساعدة",
-                        callback_data="sup_menu"
+
+                        "sup_menu"
                     )
-                ]
+                ],
+
+                back_button()
             ])
         )
 
-    except Exception:
+    except TelegramError:
 
         delivered = False
 
     text = (
+
         "✅ تم فك ربط الحساب.\n\n"
-        f"الطالب: {student['fullname'][:150]}"
+
+        f"الطالب: {short(student['fullname'], 150)}"
     )
 
     if not delivered:
 
         text += (
-            "\n\nتعذر إرسال إشعار للطالب."
+
+            "\n\n⚠️ تعذر إرسال إشعار للطالب."
         )
 
     await render(
+
         context,
+
         admin_id,
+
         text,
+
         admin_back()
     )
 
 
 # ==========================================
-# ADVANCED ADMIN CALLBACK ROUTER
+# ADMIN SEARCH SCREEN
+# ==========================================
+
+async def ask_search(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    clear_admin_flow(context)
+
+    context.user_data[
+        "admin_step"
+    ] = "advanced_search"
+
+    await render(
+
+        context,
+
+        admin_id,
+
+        (
+
+            "🔎 البحث عن طالب\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            "أرسل إحدى البيانات التالية:\n\n"
+
+            "• الاسم أو جزء منه\n"
+
+            "• الرقم الجامعي\n"
+
+            "• Telegram ID\n"
+
+            "• اسم المستخدم @username"
+        ),
+
+        K([
+
+            [
+                btn(
+
+                    "❌ إلغاء",
+
+                    "admin_users"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# ADMIN CALLBACK ROUTER
 # ==========================================
 
 async def handle_admin_callback(
@@ -2663,30 +3191,26 @@ async def handle_admin_callback(
     query = update.callback_query
 
     if not query:
+
         return False
 
     data = query.data or ""
 
-    custom = (
-        data == "admin_search"
-        or data.startswith("admin_ac_")
-    )
+    if not (
 
-    if not custom:
+        data == "admin"
 
-        context.user_data.pop(
-            "admin_draft", None
-        )
+        or data.startswith("admin_")
+    ):
 
-        return await _previous_admin_callback(
-            update,
-            context
-        )
+        return False
 
     if not authorized(update):
 
         await query.answer(
+
             "غير مصرح لك.",
+
             show_alert=True
         )
 
@@ -2694,95 +3218,526 @@ async def handle_admin_callback(
 
     admin_id = update.effective_user.id
 
-    await query.answer()
+    try:
 
-    if data == "admin_search":
+        await query.answer()
+
+    except TelegramError:
+
+        pass
+
+    context.user_data.pop(
+
+        "admin_step",
+
+        None
+    )
+
+    if not data.startswith("admin_ac_do_"):
 
         context.user_data.pop(
-            "admin_draft", None
+
+            "admin_draft",
+
+            None
         )
 
-        context.user_data["admin_step"] = (
-            "advanced_search"
-        )
+    try:
+
+        # ==================================
+        # ADMIN DASHBOARD
+        # ==================================
+
+        if data == "admin":
+
+            await show_admin(
+
+                context,
+
+                admin_id
+            )
+
+        # ==================================
+        # USER MANAGEMENT
+        # ==================================
+
+        elif data == "admin_users":
+
+            context.user_data[
+                "admin_search"
+            ] = ""
+
+            await show_users(
+
+                context,
+
+                admin_id
+            )
+
+        elif data.startswith("admin_page_"):
+
+            page = int(
+
+                data.removeprefix(
+                    "admin_page_"
+                )
+            )
+
+            await show_users(
+
+                context,
+
+                admin_id,
+
+                page
+            )
+
+        elif data == "admin_search":
+
+            await ask_search(
+
+                context,
+
+                admin_id
+            )
+
+        elif data.startswith("admin_info_"):
+
+            target = int(
+
+                data.removeprefix(
+                    "admin_info_"
+                )
+            )
+
+            await show_user_details(
+
+                context,
+
+                admin_id,
+
+                target
+            )
+
+        # ==================================
+        # SUPPORT TICKETS
+        # ==================================
+
+        elif data.startswith("admin_ac_tickets_"):
+
+            target = int(
+
+                data.removeprefix(
+                    "admin_ac_tickets_"
+                )
+            )
+
+            support.clear_support_flow(
+                context
+            )
+
+            context.user_data[
+                "support_search"
+            ] = str(target)
+
+            await support.show_ticket_list(
+
+                context,
+
+                admin_id,
+
+                "search",
+
+                0,
+
+                True
+            )
+
+        # ==================================
+        # ACCOUNT UNLINK
+        # ==================================
+
+        elif data.startswith("admin_ac_unlink_"):
+
+            target = int(
+
+                data.removeprefix(
+                    "admin_ac_unlink_"
+                )
+            )
+
+            await ask_admin_unlink(
+
+                context,
+
+                admin_id,
+
+                target
+            )
+
+        elif data.startswith("admin_ac_do_"):
+
+            nonce = data.removeprefix(
+                "admin_ac_do_"
+            )
+
+            await confirm_admin_unlink(
+
+                context,
+
+                admin_id,
+
+                nonce
+            )
+
+        # ==================================
+        # STATISTICS
+        # ==================================
+
+        elif data == "admin_stats":
+
+            await show_statistics(
+
+                context,
+
+                admin_id
+            )
+
+        # ==================================
+        # FEATURES
+        # ==================================
+
+        elif data == "admin_features":
+
+            await show_features(
+
+                context,
+
+                admin_id
+            )
+
+        elif data.startswith("admin_features_page_"):
+
+            page = int(
+
+                data.removeprefix(
+                    "admin_features_page_"
+                )
+            )
+
+            await show_features(
+
+                context,
+
+                admin_id,
+
+                page
+            )
+
+        elif data.startswith("admin_feature_toggle_"):
+
+            name = data.removeprefix(
+
+                "admin_feature_toggle_"
+            )
+
+            if name not in FEATURE_LABELS:
+
+                raise ValueError(
+                    "الخاصية غير موجودة."
+                )
+
+            enabled = await bg(
+
+                toggle_feature,
+
+                admin_id,
+
+                name
+            )
+
+            page = (
+
+                list(FEATURE_LABELS).index(name)
+
+                // 8
+            )
+
+            label = FEATURE_LABELS[name]
+
+            notice = (
+
+                f"{label}\n"
+
+                f"الإعداد: {state_label(enabled)}"
+            )
+
+            await show_features(
+
+                context,
+
+                admin_id,
+
+                page,
+
+                notice
+            )
+
+        elif data in (
+
+            "admin_feature_radar",
+
+            "admin_radar_toggle"
+        ):
+
+            enabled = await bg(
+
+                toggle_radar,
+
+                admin_id
+            )
+
+            await show_features(
+
+                context,
+
+                admin_id,
+
+                0,
+
+                f"رادار Moodle: {state_label(enabled)}"
+            )
+
+        # ==================================
+        # AI MANAGEMENT
+        # ==================================
+
+        elif data == "admin_ai":
+
+            await show_ai_settings(
+
+                context,
+
+                admin_id
+            )
+
+        elif data in (
+
+            "admin_ai_pause",
+
+            "admin_ai_resume"
+        ):
+
+            paused = (
+                data == "admin_ai_pause"
+            )
+
+            await bg(
+
+                set_setting,
+
+                admin_id,
+
+                "ai_paused",
+
+                paused
+            )
+
+            await show_ai_settings(
+
+                context,
+
+                admin_id
+            )
+
+        # ==================================
+        # MAINTENANCE
+        # ==================================
+
+        elif data == "admin_maintenance":
+
+            await show_maintenance(
+
+                context,
+
+                admin_id
+            )
+
+        elif data == "admin_maintenance_ask":
+
+            await render(
+
+                context,
+
+                admin_id,
+
+                (
+
+                    "⚠️ تأكيد وضع الصيانة\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+
+                    "سيتم تقييد الاستخدام العادي "
+                    "للطلاب.\n\n"
+
+                    "هل تريد المتابعة؟"
+                ),
+
+                K([
+
+                    [
+                        btn(
+
+                            "✅ تأكيد التفعيل",
+
+                            "admin_maintenance_on"
+                        )
+                    ],
+
+                    [
+                        btn(
+
+                            "❌ إلغاء",
+
+                            "admin_maintenance"
+                        )
+                    ]
+                ])
+            )
+
+        elif data in (
+
+            "admin_maintenance_on",
+
+            "admin_maintenance_off"
+        ):
+
+            enabled = data.endswith(
+                "_on"
+            )
+
+            await bg(
+
+                set_setting,
+
+                admin_id,
+
+                "maintenance",
+
+                enabled
+            )
+
+            await show_maintenance(
+
+                context,
+
+                admin_id
+            )
+
+        # ==================================
+        # SYSTEM STATUS
+        # ==================================
+
+        elif data == "admin_status":
+
+            await show_system_status(
+
+                context,
+
+                admin_id
+            )
+
+        # ==================================
+        # AUDIT HISTORY
+        # ==================================
+
+        elif data.startswith("admin_audit_"):
+
+            page = int(
+
+                data.removeprefix(
+                    "admin_audit_"
+                )
+            )
+
+            await show_audit_history(
+
+                context,
+
+                admin_id,
+
+                page
+            )
+
+        # ==================================
+        # SYSTEM MONITOR
+        # ==================================
+
+        elif data == "admin_errors":
+
+            import security
+
+            await security.show_error_log(
+
+                context,
+
+                admin_id
+            )
+
+        elif data == "admin_activity":
+
+            import security
+
+            await security.show_activity(
+
+                context,
+
+                admin_id
+            )
+
+        else:
+
+            await render(
+
+                context,
+
+                admin_id,
+
+                "هذه العملية غير متاحة.",
+
+                admin_back()
+            )
+
+    except ValueError:
 
         await render(
+
             context,
+
             admin_id,
-            (
-                "🔎 البحث عن طالب\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
 
-                "أدخل إحدى البيانات التالية:\n\n"
+            "⚠️ تعذر تنفيذ العملية المطلوبة.",
 
-                "• الاسم أو جزء منه\n"
-                "• الرقم الجامعي\n"
-                "• Telegram ID\n"
-                "• اسم المستخدم @username"
-            ),
-            K([
-                [
-                    B(
-                        "❌ إلغاء",
-                        callback_data="admin_users"
-                    )
-                ]
-            ])
+            admin_back()
         )
 
-    elif data.startswith("admin_ac_unlink_"):
+    except PermissionError:
 
-        target_id = int(
-            data.removeprefix(
-                "admin_ac_unlink_"
-            )
-        )
+        await render(
 
-        await ask_admin_unlink(
             context,
+
             admin_id,
-            target_id
-        )
 
-    elif data.startswith("admin_ac_do_"):
+            "⛔ لا تملك صلاحية تنفيذ العملية.",
 
-        nonce = data.removeprefix(
-            "admin_ac_do_"
-        )
-
-        await confirm_admin_unlink(
-            context,
-            admin_id,
-            nonce
-        )
-
-    elif data.startswith("admin_ac_tickets_"):
-
-        target_id = int(
-            data.removeprefix(
-                "admin_ac_tickets_"
-            )
-        )
-
-        support.clear_support_flow(context)
-
-        context.user_data["support_search"] = (
-            str(target_id)
-        )
-
-        await support.show_ticket_list(
-            context,
-            admin_id,
-            "search",
-            0,
-            True
+            admin_back()
         )
 
     return True
 
 
 # ==========================================
-# ADVANCED ADMIN TEXT SEARCH
+# ADMIN MESSAGE ROUTER
 # ==========================================
 
 async def handle_admin_message(
@@ -2791,58 +3746,87 @@ async def handle_admin_message(
 ):
 
     if not authorized(update):
+
         return False
 
-    if (
-        context.user_data.get("admin_step")
-        != "advanced_search"
+    step = context.user_data.get(
+        "admin_step"
+    )
+
+    if step not in (
+
+        "search",
+
+        "advanced_search"
     ):
 
-        return await _previous_admin_message(
-            update,
-            context
-        )
+        return False
 
     if not update.message:
+
         return False
 
     admin_id = update.effective_user.id
 
-    search = (
-        update.message.text or ""
-    ).strip()[:100]
+    search = short(
+
+        update.message.text,
+
+        100
+    )
 
     if not search:
 
         await render(
+
             context,
+
             admin_id,
-            "أدخل بيانات البحث كنص.",
+
+            "أرسل بيانات البحث كنص.",
+
             admin_back()
         )
 
         return True
 
-    context.user_data["admin_search"] = search
+    context.user_data[
+        "admin_search"
+    ] = search
 
     context.user_data.pop(
-        "admin_step", None
+
+        "admin_step",
+
+        None
     )
 
     try:
 
         await delete_input(
+
             update,
+
             context
         )
 
-    except Exception:
+    except TelegramError:
+
         pass
 
     await show_users(
+
         context,
+
         admin_id,
+
         0
     )
 
     return True
+
+
+# ==========================================
+# AZHAR PLUS 2.1
+# END OF ADMIN CONTROL CENTER
+# ==========================================
