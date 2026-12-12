@@ -1177,3 +1177,51 @@ async def check_reminders(context):
             f"Time: {elapsed}s",
             flush=True
   )
+        # ==========================================
+# ADVANCED NOTIFICATION SECURITY
+# ==========================================
+
+def is_current_user(tg_id, moodle_id):
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT 1
+            FROM users u
+
+            WHERE u.telegram_id = %s
+
+            AND u.moodle_id = %s
+
+            AND u.notifications = 1
+
+            AND NOT EXISTS (
+
+                SELECT 1
+                FROM active_admin_blocks b
+                WHERE b.telegram_id = u.telegram_id
+
+            )
+
+            AND NOT EXISTS (
+
+                SELECT 1
+                FROM active_account_restrictions r
+
+                WHERE r.moodle_id = u.moodle_id
+
+                AND (
+                    r.scope = 'moodle'
+
+                    OR (
+                        r.scope = 'pair'
+                        AND r.telegram_id = u.telegram_id
+                    )
+                )
+            )
+        """, (
+            tg_id,
+            moodle_id
+        ))
+
+        return cur.fetchone() is not None
