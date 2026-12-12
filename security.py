@@ -769,3 +769,35 @@ async def show_access_denied(
             ]
         ])
     )
+    import traceback
+
+_previous_record_error = record_error
+
+def record_error(source, error):
+
+    print(
+        f"[AZHAR ERROR] {source}: "
+        f"{type(error).__name__}",
+        flush=True
+    )
+
+    for frame in traceback.extract_tb(
+        error.__traceback__
+    ):
+        print(
+            f"File: {frame.filename} | "
+            f"Line: {frame.lineno} | "
+            f"Function: {frame.name}",
+            flush=True
+        )
+
+    if getattr(error, "pgcode", None):
+        print(
+            f"Database error code: {error.pgcode}",
+            flush=True
+        )
+
+    return _previous_record_error(
+        source,
+        error
+    )
