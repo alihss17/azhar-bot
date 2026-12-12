@@ -3697,6 +3697,1226 @@ def main():
         drop_pending_updates=True
     )
 
+# ==========================================
+# AZHAR PLUS - ACCOUNT & SUPPORT INTEGRATION
+# ==========================================
+
+import secrets
+import support
+import account_control as ac
+
+
+_previous_clear_flow = clear_flow
+_previous_link_message = handle_link_message
+
+_previous_callback_handler = callback_handler.__wrapped__
+_previous_message_handler = message_handler.__wrapped__
+_previous_start_command = start_command.__wrapped__
+
+
+# ==========================================
+# SUPPORT BUTTONS
+# ==========================================
+
+def support_button():
+
+    return [
+        button(
+            "🎧 الدعم والمساعدة",
+            "sup_menu"
+        )
+    ]
+
+
+# ==========================================
+# CLEAR ACTIVE OPERATIONS
+# ==========================================
+
+async def clear_flow(
+    context,
+    tg_id,
+    keep=None
+):
+
+    await _previous_clear_flow(
+        context,
+        tg_id,
+        keep
+    )
+
+    if keep != "support":
+
+        support.clear_support_flow(
+            context
+        )
+
+    if keep != "unlink":
+
+        context.user_data.pop(
+            "unlink_confirmation",
+            None
+        )
+
+
+# ==========================================
+# NEW HOME SCREEN
+# ==========================================
+
+async def show_home(
+    context,
+    tg_id
+):
+
+    await clear_flow(
+        context,
+        tg_id
+    )
+
+    user = await bg(
+        db.get_user,
+        tg_id
+    )
+
+    if user:
+
+        fullname = short(
+            user.get("fullname"),
+            120
+        )
+
+        first_name = (
+            fullname.split()[0]
+            if fullname else "طالب"
+        )
+
+        text = (
+            "🎓 Azhar Plus\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"أهلاً بك، {first_name} 👋"
+        )
+
+        rows = [
+            [
+                button(
+                    "📚 موادي",
+                    "courses"
+                ),
+                button(
+                    "📝 واجباتي",
+                    "assign"
+                )
+            ],
+            [
+                button(
+                    "📋 اختباراتي",
+                    "quizzes"
+                ),
+                button(
+                    "📅 التقويم",
+                    "calendar"
+                )
+            ],
+            [
+                button(
+                    "📊 تقدمي الدراسي",
+                    "study"
+                ),
+                button(
+                    "⏱ جلسات التركيز",
+                    "focus"
+                )
+            ],
+            [
+                button(
+                    "🔔 الإشعارات",
+                    "settings"
+                ),
+                button(
+                    "👤 حسابي",
+                    "account"
+                )
+            ],
+            support_button()
+        ]
+
+    else:
+
+        text = (
+            "🎓 Azhar Plus\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "أهلاً بك 👋\n\n"
+            "اربط حسابك الجامعي للبدء."
+        )
+
+        rows = [
+            [
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
+                )
+            ],
+            support_button(),
+            [
+                button(
+                    "❓ المساعدة",
+                    "help"
+                )
+            ]
+        ]
+
+    if kb.is_admin(tg_id):
+
+        rows.append([
+            button(
+                "🛡 لوحة الإدارة",
+                "admin"
+            )
+        ])
+
+    await ui.render(
+        context,
+        tg_id,
+        text,
+        markup(rows)
+    )
+
+
+# ==========================================
+# RESTRICTION SCREEN
+# ==========================================
+
+async def show_restricted_access(
+    context,
+    tg_id,
+    reason
+):
+
+    await clear_flow(
+        context,
+        tg_id
+    )
+
+    rows = []
+
+    if reason == "blocked":
+
+        block = await bg(
+            moderation.get_active_block,
+            tg_id
+        )
+
+        text = (
+            moderation.blocked_text(block)
+            if block else
+            "تم تقييد استخدام حسابك."
+        )
+
+        rows.append([
+            button(
+                "🔓 فك ربط الحساب",
+                "unlink"
+            )
+        ])
+
+    elif reason == "account_restricted":
+
+        restriction = await bg(
+            ac.get_current_restriction,
+            tg_id
+        )
+
+        text = (
+            ac.restriction_text(restriction)
+            if restriction else
+            "يرجى تحديث حالة حسابك."
+        )
+
+        rows.extend([
+            [
+                button(
+                    "🔗 ربط حساب آخر",
+                    "relink"
+                )
+            ],
+            [
+                button(
+                    "🔓 فك الربط",
+                    "unlink"
+                )
+            ]
+        ])
+
+    elif reason == "maintenance":
+
+        text = (
+            "🛠 البوت تحت الصيانة حالياً.\n\n"
+            "يرجى المحاولة لاحقاً."
+        )
+
+    else:
+
+        text = (
+            "تعذر الوصول إلى حسابك حالياً."
+        )
+
+    rows.extend([
+        support_button(),
+        [
+            button(
+                "🔄 تحديث الحالة",
+                "home"
+            )
+        ]
+    ])
+
+    await ui.render(
+        context,
+        tg_id,
+        text,
+        markup(rows)
+    )
+
+
+# ==========================================
+# MAIN ACCESS CONTROL
+# ==========================================
+
+async def access_allowed(
+    update,
+    context
+):
+
+    tg_id = update.effective_user.id
+
+    allowed, reason = await bg(
+        security.can_access,
+        tg_id
+    )
+
+    if allowed:
+        return True
+
+    if update.callback_query:
+
+        try:
+
+            await update.callback_query.answer()
+
+        except TelegramError:
+            pass
+
+    await show_restricted_access(
+        context,
+        tg_id,
+        reason
+    )
+
+    return False
+
+
+# ==========================================
+# ACCOUNT ALREADY LINKED
+# ==========================================
+
+async def show_duplicate_account(
+    context,
+    tg_id
+):
+
+    await ui.render(
+        context,
+        tg_id,
+        (
+            "⚠️ الحساب مرتبط مسبقاً\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "حسابك الجامعي مرتبط بحساب "
+            "تيليجرام آخر.\n\n"
+            "فك الربط من الحساب السابق أو "
+            "تواصل مع الدعم."
+        ),
+        markup([
+            [
+                button(
+                    "🔄 إعادة المحاولة",
+                    "link"
+                )
+            ],
+            [
+                button(
+                    "⚠️ الحساب ليس معي",
+                    "sup_new_stolen"
+                )
+            ],
+            support_button(),
+            home_button()
+        ])
+    )
+
+
+# ==========================================
+# RESTRICTED LOGIN SCREEN
+# ==========================================
+
+async def show_restricted_login(
+    context,
+    tg_id,
+    restriction
+):
+
+    await ui.render(
+        context,
+        tg_id,
+        ac.restriction_text(restriction),
+        markup([
+            [
+                button(
+                    "🔗 ربط حساب آخر",
+                    "relink"
+                )
+            ],
+            [
+                button(
+                    "🚫 الاعتراض على الحظر",
+                    "sup_new_ban"
+                )
+            ],
+            support_button(),
+            home_button()
+        ])
+    )
+
+
+# ==========================================
+# SECURE UNIVERSITY ACCOUNT LINKING
+# ==========================================
+
+async def handle_link_message(
+    update,
+    context
+):
+
+    user = update.effective_user
+
+    tg_id = user.id
+
+    state = context.user_data.get(
+        "link_state"
+    )
+
+    if not state:
+        return False
+
+    started = context.user_data.get(
+        "link_started",
+        0
+    )
+
+    if (
+        state != "password"
+        or time.monotonic() - started > 300
+        or not update.message.text
+    ):
+
+        return await _previous_link_message(
+            update,
+            context
+        )
+
+    university_number = (
+        context.user_data.pop(
+            "link_username",
+            ""
+        )
+    )
+
+    password = update.message.text
+
+    context.user_data.pop(
+        "link_state",
+        None
+    )
+
+    context.user_data.pop(
+        "link_started",
+        None
+    )
+
+    await delete_input_safely(
+        update,
+        context
+    )
+
+    await ui.loading(
+        context,
+        tg_id,
+        "جاري ربط حسابك"
+    )
+
+    try:
+
+        cookie, uid, fullname = await bg(
+            login_moodle,
+            university_number,
+            password
+        )
+
+        uid = int(uid)
+
+        # Check the Telegram account,
+        # Moodle account and account pair.
+
+        allowed, reason, restriction = await bg(
+            security.can_link_account,
+            tg_id,
+            uid
+        )
+
+        if not allowed:
+
+            if restriction:
+
+                await show_restricted_login(
+                    context,
+                    tg_id,
+                    restriction
+                )
+
+            else:
+
+                await show_restricted_access(
+                    context,
+                    tg_id,
+                    reason
+                )
+
+            return True
+
+        duplicate = await bg(
+            linked_to_another_account,
+            tg_id,
+            uid
+        )
+
+        if duplicate:
+
+            await show_duplicate_account(
+                context,
+                tg_id
+            )
+
+            return True
+
+        # Database unique index prevents
+        # duplicate links during concurrent logins.
+
+        await bg(
+            db.save_user_direct,
+            tg_id,
+            uid,
+            fullname,
+            cookie
+        )
+
+        clear_cache(context)
+
+        identity_saved = await bg(
+            ac.save_identity,
+            tg_id,
+            uid,
+            university_number,
+            user.username
+        )
+
+        if not identity_saved:
+
+            await ui.render(
+                context,
+                tg_id,
+                "تعذر إكمال الربط. حاول مجدداً.",
+                markup([
+                    [
+                        button(
+                            "🔄 إعادة المحاولة",
+                            "relink"
+                        )
+                    ],
+                    support_button()
+                ])
+            )
+
+            return True
+
+        # Recheck access after saving.
+
+        allowed, reason, restriction = await bg(
+            security.can_link_account,
+            tg_id,
+            uid
+        )
+
+        if not allowed:
+
+            if restriction:
+
+                await show_restricted_login(
+                    context,
+                    tg_id,
+                    restriction
+                )
+
+            else:
+
+                await show_restricted_access(
+                    context,
+                    tg_id,
+                    reason
+                )
+
+            return True
+
+        await bg(
+            security.track_activity,
+            tg_id
+        )
+
+    except UniqueViolation as error:
+
+        if (
+            error.diag.constraint_name
+            != "users_moodle_id_unique"
+        ):
+            raise
+
+        await show_duplicate_account(
+            context,
+            tg_id
+        )
+
+        return True
+
+    except MoodleError:
+
+        await ui.render(
+            context,
+            tg_id,
+            (
+                "⚠️ تعذر ربط الحساب.\n\n"
+                "تأكد من بياناتك وحاول مجدداً."
+            ),
+            markup([
+                [
+                    button(
+                        "🔄 إعادة المحاولة",
+                        "link"
+                    )
+                ],
+                support_button(),
+                home_button()
+            ])
+        )
+
+        return True
+
+    finally:
+
+        password = None
+        cookie = None
+
+    await show_home(
+        context,
+        tg_id
+    )
+
+    return True
+
+
+# ==========================================
+# ACCOUNT INFORMATION
+# ==========================================
+
+async def show_account(
+    context,
+    tg_id,
+    user
+):
+
+    identity = await bg(
+        support.get_identity,
+        tg_id
+    )
+
+    identity = identity or {}
+
+    university_number = (
+        identity.get("university_number")
+        or "غير متوفر"
+    )
+
+    text = (
+        "👤 حسابي\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"الاسم: "
+        f"{short(user.get('fullname'), 150)}\n\n"
+
+        f"الرقم الجامعي: "
+        f"{university_number}\n\n"
+
+        "حالة الحساب: مرتبط ✅"
+    )
+
+    await ui.render(
+        context,
+        tg_id,
+        text,
+        markup([
+            [
+                button(
+                    "🔄 تحديث الربط",
+                    "relink"
+                )
+            ],
+            [
+                button(
+                    "🔓 فك الربط",
+                    "unlink"
+                )
+            ],
+            support_button(),
+            [
+                button(
+                    "ℹ️ حول البوت",
+                    "about"
+                )
+            ],
+            home_button()
+        ])
+    )
+
+
+# ==========================================
+# SECURE UNLINK CONFIRMATION
+# ==========================================
+
+async def ask_unlink(
+    context,
+    tg_id
+):
+
+    await clear_flow(
+        context,
+        tg_id
+    )
+
+    identity = await bg(
+        support.get_identity,
+        tg_id
+    )
+
+    if not identity:
+
+        await ui.render(
+            context,
+            tg_id,
+            "لا يوجد حساب مرتبط.",
+            markup([
+                support_button(),
+                home_button()
+            ])
+        )
+
+        return
+
+    nonce = secrets.token_hex(6)
+
+    context.user_data[
+        "unlink_confirmation"
+    ] = {
+        "nonce": nonce,
+        "moodle_id": identity["moodle_id"],
+        "created": time.monotonic()
+    }
+
+    await ui.render(
+        context,
+        tg_id,
+        (
+            "🔓 فك ربط الحساب\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            "قد يؤدي فك الربط إلى حذف "
+            "تقدمك الدراسي المحفوظ.\n\n"
+
+            "هل تريد المتابعة؟"
+        ),
+        markup([
+            [
+                button(
+                    "✅ تأكيد",
+                    f"confirm_unlink:{nonce}"
+                )
+            ],
+            [
+                button(
+                    "❌ إلغاء",
+                    "home"
+                )
+            ]
+        ])
+    )
+
+
+async def confirm_safe_unlink(
+    context,
+    tg_id,
+    nonce
+):
+
+    confirmation = context.user_data.get(
+        "unlink_confirmation"
+    )
+
+    if not confirmation:
+        return
+
+    if confirmation["nonce"] != nonce:
+        return
+
+    if (
+        time.monotonic()
+        - confirmation["created"] > 300
+    ):
+
+        context.user_data.pop(
+            "unlink_confirmation",
+            None
+        )
+
+        await ui.render(
+            context,
+            tg_id,
+            "انتهت مهلة التأكيد.",
+            back()
+        )
+
+        return
+
+    identity = await bg(
+        support.get_identity,
+        tg_id
+    )
+
+    if (
+        not identity
+        or identity["moodle_id"]
+        != confirmation["moodle_id"]
+    ):
+
+        await show_home(
+            context,
+            tg_id
+        )
+
+        return
+
+    context.user_data.pop(
+        "unlink_confirmation",
+        None
+    )
+
+    await bg(
+        db.unlink_user,
+        tg_id
+    )
+
+    clear_cache(context)
+
+    await clear_flow(
+        context,
+        tg_id
+    )
+
+    await ui.render(
+        context,
+        tg_id,
+        "✅ تم فك ربط الحساب.",
+        markup([
+            [
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
+                )
+            ],
+            support_button(),
+            home_button()
+        ])
+    )
+
+
+# ==========================================
+# START COMMAND
+# ==========================================
+
+@serialized
+async def start_command(
+    update,
+    context
+):
+
+    if not private(update):
+        return
+
+    user = update.effective_user
+
+    try:
+
+        await bg(
+            ac.update_telegram_username,
+            user.id,
+            user.username
+        )
+
+    except Exception as error:
+
+        logger.warning(
+            "Identity update: %s",
+            type(error).__name__
+        )
+
+    return await _previous_start_command(
+        update,
+        context
+    )
+
+
+# ==========================================
+# ADVANCED CALLBACK ROUTER
+# ==========================================
+
+@serialized
+async def callback_handler(
+    update,
+    context
+):
+
+    query = update.callback_query
+
+    if not query:
+        return
+
+    if not private(update):
+
+        await query.answer(
+            "استخدم المحادثة الخاصة.",
+            show_alert=True
+        )
+
+        return
+
+    tg_id = update.effective_user.id
+
+    data = query.data or ""
+
+    try:
+
+        # Support remains accessible
+        # even during an account restriction.
+
+        if data.startswith((
+            "sup_",
+            "asup_"
+        )):
+
+            if (
+                data.startswith("asup_")
+                and not kb.is_admin(tg_id)
+            ):
+
+                await query.answer(
+                    "لا تملك صلاحية الوصول.",
+                    show_alert=True
+                )
+
+                return
+
+            current = await ui.is_main_message(
+                query
+            )
+
+            external = (
+                data == "sup_menu"
+
+                or data.startswith((
+                    "sup_open_",
+                    "asup_open_"
+                ))
+            )
+
+            if not current and not external:
+
+                await query.answer(
+                    "افتح القائمة الرئيسية.",
+                    show_alert=True
+                )
+
+                return
+
+            await clear_flow(
+                context,
+                tg_id,
+                "support"
+            )
+
+            await support.handle_support_callback(
+                update,
+                context
+            )
+
+            return
+
+        # Restricted users can unlink,
+        # but cannot bypass their bans.
+
+        if (
+            data == "unlink"
+            or data.startswith(
+                "confirm_unlink:"
+            )
+        ):
+
+            if not await ui.is_main_message(
+                query
+            ):
+
+                await query.answer(
+                    "افتح القائمة الرئيسية.",
+                    show_alert=True
+                )
+
+                return
+
+            await query.answer()
+
+            if data == "unlink":
+
+                await ask_unlink(
+                    context,
+                    tg_id
+                )
+
+            else:
+
+                nonce = data.split(
+                    ":", 1
+                )[1]
+
+                await confirm_safe_unlink(
+                    context,
+                    tg_id,
+                    nonce
+                )
+
+            return
+
+        if data == "confirm_unlink":
+
+            await query.answer(
+                "يرجى إعادة فتح خيار فك الربط.",
+                show_alert=True
+            )
+
+            return
+
+        # Allow changing the Moodle account
+        # when only that account or pair is banned.
+
+        if data in (
+            "link",
+            "relink"
+        ):
+
+            current = await ui.is_main_message(
+                query
+            )
+
+            if (
+                not current
+                and data != "relink"
+            ):
+
+                await query.answer(
+                    "افتح القائمة الرئيسية.",
+                    show_alert=True
+                )
+
+                return
+
+            allowed, reason = await bg(
+                security.can_access,
+                tg_id
+            )
+
+            await query.answer()
+
+            if (
+                allowed
+                or reason == "account_restricted"
+            ):
+
+                await start_link(
+                    context,
+                    tg_id
+                )
+
+            else:
+
+                await show_restricted_access(
+                    context,
+                    tg_id,
+                    reason
+                )
+
+            return
+
+        # Existing menus, administration,
+        # courses and study functions.
+
+        return await _previous_callback_handler(
+            update,
+            context
+        )
+
+    except Exception as error:
+
+        await bg(
+            security.record_error,
+            "interface",
+            error
+        )
+
+        await ui.render(
+            context,
+            tg_id,
+            "تعذر تنفيذ العملية. حاول مجدداً.",
+            markup([
+                support_button(),
+                home_button()
+            ])
+        )
+
+
+# ==========================================
+# ADVANCED MESSAGE ROUTER
+# ==========================================
+
+@serialized
+async def message_handler(
+    update,
+    context
+):
+
+    if not private(update):
+        return
+
+    if not update.message:
+        return
+
+    tg_id = update.effective_user.id
+
+    try:
+
+        # Handle login input separately
+        # so a Moodle restriction cannot
+        # prevent linking a different account.
+
+        link_state = context.user_data.get(
+            "link_state"
+        )
+
+        if link_state:
+
+            allowed, reason = await bg(
+                security.can_access,
+                tg_id
+            )
+
+            if (
+                not allowed
+                and reason != "account_restricted"
+            ):
+
+                if link_state == "password":
+
+                    await delete_input_safely(
+                        update,
+                        context
+                    )
+
+                await show_restricted_access(
+                    context,
+                    tg_id,
+                    reason
+                )
+
+                return
+
+            await handle_link_message(
+                update,
+                context
+            )
+
+            return
+
+        # Support is independent from
+        # normal student access.
+
+        if context.user_data.get(
+            "support_step"
+        ):
+
+            await support.handle_support_message(
+                update,
+                context
+            )
+
+            return
+
+        return await _previous_message_handler(
+            update,
+            context
+        )
+
+    except Exception as error:
+
+        if context.user_data.get(
+            "link_state"
+        ) == "password":
+
+            await delete_input_safely(
+                update,
+                context
+            )
+
+        await bg(
+            security.record_error,
+            "telegram",
+            error
+        )
+
+        await ui.render(
+            context,
+            tg_id,
+            "تعذر تنفيذ العملية. حاول مجدداً.",
+            markup([
+                support_button(),
+                home_button()
+            ])
+        )
+
+
+# ==========================================
+# START AZHAR PLUS
+# ==========================================
 
 if __name__ == "__main__":
 
