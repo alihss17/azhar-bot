@@ -536,3 +536,236 @@ async def global_error_handler(
         "Telegram handler error: %s",
         type(error).__name__
                    )
+    # ==========================================
+# AZHAR ADVANCED SECURITY
+# ==========================================
+
+import asyncio
+import account_control as ac
+
+from keyboards import is_admin
+from interface import render
+
+from telegram import InlineKeyboardButton as B
+from telegram import InlineKeyboardMarkup as K
+
+
+_original_can_access = can_access
+
+_original_can_receive_notifications = (
+    can_receive_notifications
+)
+
+_original_show_access_denied = (
+    show_access_denied
+)
+
+
+# ==========================================
+# ADVANCED ACCESS CONTROL
+# ==========================================
+
+def can_access(tg_id):
+
+    allowed, reason = (
+        _original_can_access(tg_id)
+    )
+
+    if not allowed:
+        return False, reason
+
+    if is_admin(tg_id):
+        return True, None
+
+    restriction = (
+        ac.get_current_restriction(tg_id)
+    )
+
+    if restriction:
+
+        return False, "account_restricted"
+
+    return True, None
+
+
+# ==========================================
+# LOGIN SECURITY
+# ==========================================
+
+def can_link_account(
+    telegram_id,
+    moodle_id
+):
+
+    allowed, reason = (
+        _original_can_access(telegram_id)
+    )
+
+    if not allowed:
+
+        return False, reason, None
+
+    restriction = (
+        ac.get_account_restriction(
+            telegram_id,
+            moodle_id
+        )
+    ) if hasattr(
+        ac,
+        "get_account_restriction"
+    ) else None
+
+    if restriction is None:
+
+        from database import (
+            get_account_restriction
+        )
+
+        restriction = get_account_restriction(
+            telegram_id,
+            moodle_id
+        )
+
+    if restriction:
+
+        return (
+            False,
+            "account_restricted",
+            restriction
+        )
+
+    return True, None, None
+
+
+# ==========================================
+# NOTIFICATION SECURITY
+# ==========================================
+
+def can_receive_notifications(
+    tg_id,
+    *args,
+    **kwargs
+):
+
+    allowed = (
+        _original_can_receive_notifications(
+            tg_id,
+            *args,
+            **kwargs
+        )
+    )
+
+    if not allowed:
+        return False
+
+    restriction = (
+        ac.get_current_restriction(tg_id)
+    )
+
+    return restriction is None
+
+
+# ==========================================
+# STUDENT RESTRICTION SCREEN
+# ==========================================
+
+async def show_access_denied(
+    context,
+    tg_id,
+    reason
+):
+
+    if reason != "account_restricted":
+
+        return await (
+            _original_show_access_denied(
+                context,
+                tg_id,
+                reason
+            )
+        )
+
+    restriction = await asyncio.to_thread(
+        ac.get_current_restriction,
+        tg_id
+    )
+
+    if not restriction:
+
+        await render(
+            context,
+            tg_id,
+            "✅ يمكنك استخدام البوت مجدداً.",
+            K([
+                [
+                    B(
+                        "🏠 الرئيسية",
+                        callback_data="home"
+                    )
+                ]
+            ])
+        )
+
+        return
+
+    if restriction["scope"] == "pair":
+
+        text = (
+            "⛔ تم تقييد ربط الحساب\n\n"
+            "لا يمكنك استخدام هذا الحساب "
+            "الجامعي من حساب تيليجرام الحالي."
+        )
+
+    else:
+
+        text = (
+            "🚫 الحساب الجامعي محظور\n\n"
+            "لا يمكنك استخدام هذا الحساب "
+            "الجامعي حالياً."
+        )
+
+    text += (
+        "\n\n⏳ المدة المتبقية: "
+        + ac.format_remaining(
+            restriction["expires_at"]
+        )
+    )
+
+    if restriction.get("reason"):
+
+        text += (
+            "\n\nالسبب: "
+            + restriction["reason"]
+        )
+
+    await render(
+        context,
+        tg_id,
+        text,
+        K([
+            [
+                B(
+                    "🔗 ربط حساب آخر",
+                    callback_data="relink"
+                )
+            ],
+            [
+                B(
+                    "🔓 فك الربط",
+                    callback_data="unlink"
+                )
+            ],
+            [
+                B(
+                    "🎧 الدعم والمساعدة",
+                    callback_data="sup_menu"
+                )
+            ],
+            [
+                B(
+                    "🔄 تحديث الحالة",
+                    callback_data="home"
+                )
+            ]
+        ])
+    )
