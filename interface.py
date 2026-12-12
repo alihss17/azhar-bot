@@ -3,9 +3,12 @@ import asyncio
 import logging
 import weakref
 
+from collections import OrderedDict
+
 from telegram.error import (
     BadRequest,
-    Forbidden
+    Forbidden,
+    TelegramError
 )
 
 from database import database
@@ -13,13 +16,17 @@ from keyboards import back_menu
 
 
 # ==========================================
-# AZHAR PLUS 2.0
-# SINGLE MESSAGE INTERFACE
+# AZHAR PLUS
+# SMART BOTTOM INTERFACE
 # ==========================================
 
 logger = logging.getLogger(__name__)
 
 _locks = weakref.WeakValueDictionary()
+
+_screens = OrderedDict()
+
+MAX_SCREENS = 1000
 
 
 # ==========================================
@@ -36,10 +43,15 @@ def init_interface():
                 message_id BIGINT NOT NULL,
                 updated_at BIGINT NOT NULL
             );
+
+            ALTER TABLE ui_messages
+            ADD COLUMN IF NOT EXISTS
+                last_external_id BIGINT
+                NOT NULL DEFAULT 0;
         """)
 
     print(
-        "Azhar Interface initialized!",
+        "Azhar Smart Interface initialized!",
         flush=True
     )
 
@@ -67,22 +79,31 @@ def get_ui_lock(tg_id):
 # MESSAGE STORAGE
 # ==========================================
 
-def get_main_message(tg_id):
+def get_main_state(tg_id):
 
     with database() as cur:
 
         cur.execute("""
-            SELECT message_id
+            SELECT
+                message_id,
+                last_external_id
             FROM ui_messages
             WHERE telegram_id = %s
         """, (tg_id,))
 
         row = cur.fetchone()
 
-        if not row:
-            return None
+        return dict(row) if row else None
 
-        return row["message_id"]
+
+def get_main_message(tg_id):
+
+    state = get_main_state(tg_id)
+
+    return (
+        state["message_id"]
+        if state else None
+    )
 
 
 def save_main_message(tg_id, message_id):
@@ -101,12 +122,14 @@ def save_main_message(tg_id, message_id):
             ON CONFLICT (telegram_id)
 
             DO UPDATE SET
+
                 message_id = EXCLUDED.message_id,
+
                 updated_at = EXCLUDED.updated_at
 
         """, (
-            tg_id,
-            message_id,
+            int(tg_id),
+            int(message_id),
             int(time.time())
         ))
 
@@ -119,6 +142,61 @@ def forget_main_message(tg_id):
             DELETE FROM ui_messages
             WHERE telegram_id = %s
         """, (tg_id,))
+
+
+def save_external_message(tg_id, message_id):
+
+    with database() as cur:
+
+        cur.execute("""
+            UPDATE ui_messages
+
+            SET last_external_id = GREATEST(
+                last_external_id,
+                %s
+            )
+
+            WHERE telegram_id = %s
+        """, (
+            int(message_id),
+            int(tg_id)
+        ))
+
+
+# ==========================================
+# SCREEN CACHE
+# ==========================================
+
+def remember_screen(
+    tg_id,
+    message_id,
+    text,
+    keyboard,
+    parse_mode
+):
+
+    tg_id = int(tg_id)
+
+    _screens[tg_id] = {
+        "message_id": message_id,
+        "text": text,
+        "keyboard": keyboard,
+        "parse_mode": parse_mode
+    }
+
+    _screens.move_to_end(tg_id)
+
+    while len(_screens) > MAX_SCREENS:
+
+        _screens.popitem(last=False)
+
+
+def forget_screen(tg_id):
+
+    _screens.pop(
+        int(tg_id),
+        None
+    )
 
 
 # ==========================================
@@ -143,9 +221,67 @@ async def safe_delete(
 
         return True
 
-    except (BadRequest, Forbidden):
+    except TelegramError:
 
         return False
+
+
+async def remove_old_menu(
+    context,
+    tg_id,
+    message_id
+):
+
+    if not message_id:
+        return
+
+    deleted = await safe_delete(
+        context,
+        tg_id,
+        message_id
+    )
+
+    if deleted:
+        return
+
+    # If Telegram does not allow deletion,
+    # disable buttons on the obsolete menu.
+
+    try:
+
+        await context.bot.edit_message_reply_markup(
+            chat_id=tg_id,
+            message_id=message_id,
+            reply_markup=None
+        )
+
+    except TelegramError:
+        pass
+
+
+# ==========================================
+# TRACK NEW MESSAGES
+# ==========================================
+
+async def mark_new_message(
+    tg_id,
+    message_id
+):
+
+    if not message_id:
+        return
+
+    tg_id = int(tg_id)
+
+    lock = get_ui_lock(tg_id)
+
+    async with lock:
+
+        await asyncio.to_thread(
+            save_external_message,
+            tg_id,
+            message_id
+        )
 
 
 # ==========================================
@@ -159,14 +295,182 @@ async def delete_input(update, context):
     if not message:
         return False
 
+    if not update.effective_chat:
+        return False
+
     if update.effective_chat.type != "private":
         return False
 
-    return await safe_delete(
+    deleted = await safe_delete(
         context,
         message.chat_id,
         message.message_id
     )
+
+    try:
+
+        await mark_new_message(
+            message.chat_id,
+            message.message_id
+        )
+
+    except Exception as error:
+
+        logger.warning(
+            "UI tracking: %s",
+            type(error).__name__
+        )
+
+    return deleted
+
+
+# ==========================================
+# INTERNAL RENDER ENGINE
+# ==========================================
+
+async def _render_locked(
+    context,
+    tg_id,
+    text,
+    keyboard=None,
+    parse_mode=None,
+    new=False
+):
+
+    state = await asyncio.to_thread(
+        get_main_state,
+        tg_id
+    )
+
+    old_id = (
+        state["message_id"]
+        if state else None
+    )
+
+    external_id = (
+        state["last_external_id"]
+        if state else 0
+    )
+
+    # A newer message exists below the menu.
+
+    move_to_bottom = bool(
+        old_id
+        and external_id > old_id
+    )
+
+    # ======================================
+    # EDIT CURRENT MENU
+    # ======================================
+
+    if (
+        old_id
+        and not new
+        and not move_to_bottom
+    ):
+
+        try:
+
+            await context.bot.edit_message_text(
+                chat_id=tg_id,
+                message_id=old_id,
+                text=text,
+                reply_markup=keyboard,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True
+            )
+
+            remember_screen(
+                tg_id,
+                old_id,
+                text,
+                keyboard,
+                parse_mode
+            )
+
+            return old_id
+
+        except BadRequest as error:
+
+            reason = str(error).lower()
+
+            if "message is not modified" in reason:
+
+                remember_screen(
+                    tg_id,
+                    old_id,
+                    text,
+                    keyboard,
+                    parse_mode
+                )
+
+                return old_id
+
+            replaceable_errors = (
+                "message to edit not found",
+                "message can't be edited",
+                "message can not be edited",
+                "message cannot be edited",
+                "there is no text in the message"
+            )
+
+            if not any(
+                item in reason
+                for item in replaceable_errors
+            ):
+
+                raise
+
+    # ======================================
+    # SEND NEW MENU AT THE BOTTOM
+    # ======================================
+
+    message = await context.bot.send_message(
+        chat_id=tg_id,
+        text=text,
+        reply_markup=keyboard,
+        parse_mode=parse_mode,
+        disable_web_page_preview=True
+    )
+
+    try:
+
+        await asyncio.to_thread(
+            save_main_message,
+            tg_id,
+            message.message_id
+        )
+
+    except Exception:
+
+        await remove_old_menu(
+            context,
+            tg_id,
+            message.message_id
+        )
+
+        raise
+
+    remember_screen(
+        tg_id,
+        message.message_id,
+        text,
+        keyboard,
+        parse_mode
+    )
+
+    # Delete the obsolete menu only after
+    # the new menu was successfully saved.
+
+    if old_id and old_id != message.message_id:
+
+        await remove_old_menu(
+            context,
+            tg_id,
+            old_id
+        )
+
+    return message.message_id
 
 
 # ==========================================
@@ -178,7 +482,8 @@ async def render(
     tg_id,
     text,
     keyboard=None,
-    parse_mode=None
+    parse_mode=None,
+    new=False
 ):
 
     tg_id = int(tg_id)
@@ -189,9 +494,9 @@ async def render(
 
         text = "AZHAR PLUS"
 
-    # Conservative Telegram message limit
-
-    if len(text.encode("utf-16-le")) // 2 > 4096:
+    if len(
+        text.encode("utf-16-le")
+    ) // 2 > 4096:
 
         raise ValueError(
             "UI message is too long"
@@ -201,89 +506,36 @@ async def render(
 
     async with lock:
 
-        message_id = await asyncio.to_thread(
-            get_main_message,
-            tg_id
-        )
-
-        # Edit the existing main message
-
-        if message_id:
-
-            try:
-
-                await context.bot.edit_message_text(
-                    chat_id=tg_id,
-                    message_id=message_id,
-                    text=text,
-                    reply_markup=keyboard,
-                    parse_mode=parse_mode,
-                    disable_web_page_preview=True
-                )
-
-                return message_id
-
-            except BadRequest as error:
-
-                reason = str(error).lower()
-
-                # Same content:
-                # nothing needs to be changed
-
-                if "message is not modified" in reason:
-
-                    return message_id
-
-                # Only create a replacement if
-                # the previous message cannot be edited
-
-                replaceable_errors = (
-                    "message to edit not found",
-                    "message can't be edited",
-                    "message can not be edited",
-                    "message cannot be edited"
-                )
-
-                if not any(
-                    item in reason
-                    for item in replaceable_errors
-                ):
-
-                    raise
-
-        # Create a new main message
-
-        message = await context.bot.send_message(
-            chat_id=tg_id,
-            text=text,
-            reply_markup=keyboard,
-            parse_mode=parse_mode,
-            disable_web_page_preview=True
-        )
-
-        await asyncio.to_thread(
-            save_main_message,
+        return await _render_locked(
+            context,
             tg_id,
-            message.message_id
+            text,
+            keyboard,
+            parse_mode,
+            new
         )
 
-        # Remove obsolete menu buttons
 
-        if message_id:
+# ==========================================
+# FORCE NEW MENU
+# ==========================================
 
-            try:
+async def render_new(
+    context,
+    tg_id,
+    text,
+    keyboard=None,
+    parse_mode=None
+):
 
-                await context.bot.edit_message_reply_markup(
-                    chat_id=tg_id,
-                    message_id=message_id,
-                    reply_markup=None
-                )
-
-            except (BadRequest, Forbidden):
-
-                pass
-
-        return message.message_id
+    return await render(
+        context=context,
+        tg_id=tg_id,
+        text=text,
+        keyboard=keyboard,
+        parse_mode=parse_mode,
+        new=True
+    )
 
 
 # ==========================================
@@ -330,7 +582,7 @@ async def is_main_message(query):
         query.from_user.id
     )
 
-    return (
+    return bool(
         main_id is not None
         and main_id == query.message.message_id
     )
@@ -426,6 +678,8 @@ async def reset_interface(
     tg_id
 ):
 
+    tg_id = int(tg_id)
+
     lock = get_ui_lock(tg_id)
 
     async with lock:
@@ -437,7 +691,7 @@ async def reset_interface(
 
         if message_id:
 
-            await safe_delete(
+            await remove_old_menu(
                 context,
                 tg_id,
                 message_id
@@ -448,10 +702,79 @@ async def reset_interface(
             tg_id
         )
 
+        forget_screen(tg_id)
+
+
+# ==========================================
+# MOVE CURRENT MENU TO BOTTOM
+# ==========================================
+
+async def _refresh_locked(
+    context,
+    tg_id,
+    message_id
+):
+
+    await asyncio.to_thread(
+        save_external_message,
+        tg_id,
+        message_id
+    )
+
+    state = await asyncio.to_thread(
+        get_main_state,
+        tg_id
+    )
+
+    screen = _screens.get(tg_id)
+
+    if not state or not screen:
+
+        return None
+
+    if (
+        screen["message_id"]
+        != state["message_id"]
+    ):
+
+        return None
+
+    if message_id <= state["message_id"]:
+
+        return state["message_id"]
+
+    return await _render_locked(
+        context,
+        tg_id,
+        screen["text"],
+        screen["keyboard"],
+        screen["parse_mode"],
+        new=True
+    )
+
+
+async def refresh_after_message(
+    context,
+    tg_id,
+    message_id
+):
+
+    tg_id = int(tg_id)
+
+    lock = get_ui_lock(tg_id)
+
+    async with lock:
+
+        return await _refresh_locked(
+            context,
+            tg_id,
+            message_id
+        )
+
 
 # ==========================================
 # INDEPENDENT MESSAGES
-# Notifications / Files / Announcements
+# Notifications / Announcements
 # ==========================================
 
 async def send_independent_message(
@@ -462,10 +785,85 @@ async def send_independent_message(
     parse_mode=None
 ):
 
-    return await context.bot.send_message(
-        chat_id=tg_id,
-        text=text,
-        reply_markup=keyboard,
-        parse_mode=parse_mode,
-        disable_web_page_preview=True
-          )
+    tg_id = int(tg_id)
+
+    lock = get_ui_lock(tg_id)
+
+    async with lock:
+
+        message = await context.bot.send_message(
+            chat_id=tg_id,
+            text=text,
+            reply_markup=keyboard,
+            parse_mode=parse_mode,
+            disable_web_page_preview=True
+        )
+
+        try:
+
+            await _refresh_locked(
+                context,
+                tg_id,
+                message.message_id
+            )
+
+        except Exception as error:
+
+            logger.warning(
+                "UI refresh: %s",
+                type(error).__name__
+            )
+
+        return message
+
+
+# ==========================================
+# INDEPENDENT DOCUMENTS
+# ==========================================
+
+async def send_independent_document(
+    context,
+    tg_id,
+    document,
+    caption=None,
+    keyboard=None,
+    parse_mode=None,
+    **kwargs
+):
+
+    tg_id = int(tg_id)
+
+    lock = get_ui_lock(tg_id)
+
+    async with lock:
+
+        message = await context.bot.send_document(
+            chat_id=tg_id,
+            document=document,
+            caption=caption,
+            reply_markup=keyboard,
+            parse_mode=parse_mode,
+            **kwargs
+        )
+
+        try:
+
+            await _refresh_locked(
+                context,
+                tg_id,
+                message.message_id
+            )
+
+        except Exception as error:
+
+            logger.warning(
+                "UI document refresh: %s",
+                type(error).__name__
+            )
+
+        return message
+
+
+# ==========================================
+# END OF SMART INTERFACE
+# ==========================================
