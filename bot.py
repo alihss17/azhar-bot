@@ -1,17 +1,17 @@
-import os
 import io
 import time
 import asyncio
 import logging
 import threading
+import weakref
 
+from functools import wraps
 from urllib.parse import urlsplit
 
 from flask import Flask
 from waitress import serve
 
 from telegram import (
-    Update,
     InputFile,
     InlineKeyboardButton as B,
     InlineKeyboardMarkup as K
@@ -49,8 +49,8 @@ from moodle import (
 
 
 # ==========================================
-# AZHAR PLUS 2.0
-# MAIN APPLICATION
+# AZHAR PLUS 2.0.1
+# PERFORMANCE UPDATE
 # ==========================================
 
 logging.basicConfig(level=logging.WARNING)
@@ -68,11 +68,17 @@ for name in (
 
 logger = logging.getLogger(__name__)
 
+VERSION = "2.0.1"
 PAGE_SIZE = 6
+CACHE_TTL = 300
+MAX_CACHE_ENTRIES = 24
+MAX_CONCURRENT_UPDATES = 8
 
 app_web = Flask(__name__)
 
 READY = False
+
+_user_locks = weakref.WeakValueDictionary()
 
 
 # ==========================================
@@ -83,7 +89,10 @@ READY = False
 def health():
 
     if READY:
-        return "Azhar Plus 2.0 is Running!", 200
+        return (
+            f"Azhar Plus {VERSION} is Running!",
+            200
+        )
 
     return "Azhar Plus is starting", 503
 
@@ -99,7 +108,7 @@ def run_web():
 
 
 # ==========================================
-# HELPERS
+# ASYNC HELPERS
 # ==========================================
 
 async def bg(function, *args):
@@ -112,7 +121,10 @@ async def bg(function, *args):
 
 def button(text, data):
 
-    return B(text, callback_data=data)
+    return B(
+        text,
+        callback_data=data
+    )
 
 
 def markup(rows):
@@ -132,10 +144,12 @@ def home_button():
 
 def back(data="home", label="↩ العودة"):
 
-    return markup([
-        [button(label, data)],
-        home_button()
-    ])
+    rows = [[button(label, data)]]
+
+    if data != "home":
+        rows.append(home_button())
+
+    return markup(rows)
 
 
 def short(value, limit=100):
@@ -179,8 +193,7 @@ def safe_moodle_url(url):
 
         if (
             parsed.scheme == "https"
-            and parsed.hostname
-                == original.hostname
+            and parsed.hostname == original.hostname
             and not parsed.username
             and not parsed.password
             and parsed.port in (None, 443)
@@ -209,6 +222,189 @@ async def delete_input_safely(
 
     except TelegramError:
         pass
+
+
+# ==========================================
+# PARALLEL UPDATE PROTECTION
+# ==========================================
+
+def get_user_lock(tg_id):
+
+    lock = _user_locks.get(tg_id)
+
+    if lock is None:
+
+        lock = asyncio.Lock()
+
+        _user_locks[tg_id] = lock
+
+    return lock
+
+
+def serialized(handler):
+
+    @wraps(handler)
+    async def wrapper(update, context):
+
+        if not update.effective_user:
+            return
+
+        tg_id = update.effective_user.id
+
+        lock = get_user_lock(tg_id)
+
+        if (
+            lock.locked()
+            and update.callback_query
+        ):
+
+            try:
+
+                await update.callback_query.answer(
+                    "جاري تنفيذ الطلب السابق..."
+                )
+
+            except TelegramError:
+                pass
+
+            return
+
+        async with lock:
+
+            return await handler(
+                update,
+                context
+            )
+
+    return wrapper
+
+
+# ==========================================
+# SMART CACHE
+# ==========================================
+
+def get_cache(context):
+
+    return context.user_data.setdefault(
+        "moodle_cache",
+        {}
+    )
+
+
+def clear_cache(context):
+
+    context.user_data.pop(
+        "moodle_cache",
+        None
+    )
+
+
+def cache_key(user, key):
+
+    return (
+        f"{user['moodle_id']}:{key}"
+    )
+
+
+def cache_read(context, user, key):
+
+    cache = get_cache(context)
+
+    key = cache_key(user, key)
+
+    item = cache.get(key)
+
+    if item is None:
+        return None
+
+    if time.monotonic() >= item["expires"]:
+
+        cache.pop(key, None)
+
+        return None
+
+    return item["data"]
+
+
+def cache_write(
+    context,
+    user,
+    key,
+    data
+):
+
+    cache = get_cache(context)
+
+    now = time.monotonic()
+
+    for old_key in list(cache):
+
+        if cache[old_key]["expires"] <= now:
+
+            cache.pop(
+                old_key,
+                None
+            )
+
+    key = cache_key(user, key)
+
+    cache.pop(key, None)
+
+    while len(cache) >= MAX_CACHE_ENTRIES:
+
+        oldest = next(iter(cache))
+
+        cache.pop(oldest, None)
+
+    cache[key] = {
+
+        "data": data,
+
+        "expires": now + CACHE_TTL
+    }
+
+
+async def cached_load(
+    context,
+    tg_id,
+    user,
+    key,
+    loader,
+    *args,
+    title="جاري تحميل البيانات",
+    force=False
+):
+
+    if not force:
+
+        cached = cache_read(
+            context,
+            user,
+            key
+        )
+
+        if cached is not None:
+            return cached
+
+    await ui.loading(
+        context,
+        tg_id,
+        title
+    )
+
+    result = await bg(
+        loader,
+        *args
+    )
+
+    cache_write(
+        context,
+        user,
+        key,
+        result
+    )
+
+    return result
 
 
 # ==========================================
@@ -256,17 +452,16 @@ async def clear_flow(
 
     if keep != "link":
 
-        context.user_data.pop(
-            "link_state", None
-        )
+        for key in (
+            "link_state",
+            "link_username",
+            "link_started"
+        ):
 
-        context.user_data.pop(
-            "link_username", None
-        )
-
-        context.user_data.pop(
-            "link_started", None
-        )
+            context.user_data.pop(
+                key,
+                None
+            )
 
 
 # ==========================================
@@ -323,6 +518,17 @@ async def access_allowed(
 
             return False
 
+        # The temporary ban may have
+        # expired during the check.
+
+        allowed, reason = await bg(
+            security.can_access,
+            tg_id
+        )
+
+        if allowed:
+            return True
+
     await security.show_access_denied(
         context,
         tg_id,
@@ -357,15 +563,10 @@ async def show_home(
     )
 
     hidden = {
-
         "ai",
-
         "smart_exam",
-
         "planner",
-
         "flashcards",
-
         "exam_sos"
     }
 
@@ -375,9 +576,7 @@ async def show_home(
 
         new_row = [
 
-            item
-
-            for item in row
+            item for item in row
 
             if item.callback_data not in hidden
         ]
@@ -406,8 +605,8 @@ async def show_home(
             "أهلاً بك في مساعدك الجامعي.\n\n"
 
             "📚 متابعة المواد والمحاضرات\n"
-            "📝 متابعة الواجبات والاختبارات\n"
-            "📊 متابعة الإنجاز الدراسي\n"
+            "📝 الواجبات والاختبارات\n"
+            "📊 الإنجاز الدراسي\n"
             "🎯 جلسات التركيز\n"
             "🔔 الإشعارات الذكية\n\n"
 
@@ -434,6 +633,7 @@ async def show_home(
 # COMMANDS
 # ==========================================
 
+@serialized
 async def start_command(
     update,
     context
@@ -455,17 +655,18 @@ async def start_command(
         tg_id
     )
 
-    await delete_input_safely(
-        update,
-        context
-    )
-
     await show_home(
         context,
         tg_id
     )
 
+    await delete_input_safely(
+        update,
+        context
+    )
 
+
+@serialized
 async def id_command(
     update,
     context
@@ -479,11 +680,6 @@ async def id_command(
     await clear_flow(
         context,
         tg_id
-    )
-
-    await delete_input_safely(
-        update,
-        context
     )
 
     await ui.render(
@@ -500,7 +696,13 @@ async def id_command(
         back()
     )
 
+    await delete_input_safely(
+        update,
+        context
+    )
 
+
+@serialized
 async def admin_command(
     update,
     context
@@ -522,11 +724,6 @@ async def admin_command(
 
         return
 
-    await delete_input_safely(
-        update,
-        context
-    )
-
     await clear_flow(
         context,
         tg_id
@@ -535,6 +732,11 @@ async def admin_command(
     await admin.show_admin(
         context,
         tg_id
+    )
+
+    await delete_input_safely(
+        update,
+        context
     )
 
 
@@ -571,15 +773,7 @@ async def start_link(
 
             "هذه خدمة طلابية غير رسمية."
         ),
-        markup([
-
-            [
-                button(
-                    "❌ إلغاء",
-                    "cancel_link"
-                )
-            ]
-        ])
+        kb.cancel_kb()
     )
 
 
@@ -656,9 +850,7 @@ async def handle_link_message(
 
     if state == "username":
 
-        username = (
-            update.message.text.strip()
-        )
+        username = update.message.text.strip()
 
         if (
             not username.isdecimal()
@@ -682,11 +874,6 @@ async def handle_link_message(
             "link_state"
         ] = "password"
 
-        await delete_input_safely(
-            update,
-            context
-        )
-
         await ui.render(
             context,
             tg_id,
@@ -696,7 +883,8 @@ async def handle_link_message(
 
                 "أرسل كلمة مرور Moodle.\n\n"
 
-                "لن نخزن كلمة المرور في قاعدة البيانات.\n"
+                "لن نخزن كلمة المرور "
+                "في قاعدة البيانات.\n\n"
 
                 "سنحاول حذف رسالة كلمة المرور "
                 "بعد استلامها.\n\n"
@@ -705,6 +893,11 @@ async def handle_link_message(
                 "ليست مشفرة من طرف إلى طرف."
             ),
             kb.cancel_kb()
+        )
+
+        await delete_input_safely(
+            update,
+            context
         )
 
         return True
@@ -750,6 +943,21 @@ async def handle_link_message(
                 password
             )
 
+            allowed, reason = await bg(
+                security.can_access,
+                tg_id
+            )
+
+            if not allowed:
+
+                await security.show_access_denied(
+                    context,
+                    tg_id,
+                    reason
+                )
+
+                return True
+
             await bg(
 
                 db.save_user_direct,
@@ -763,6 +971,8 @@ async def handle_link_message(
                 cookie
             )
 
+            clear_cache(context)
+
         except MoodleError:
 
             await ui.render(
@@ -772,7 +982,7 @@ async def handle_link_message(
                     "⚠️ تعذر ربط الحساب.\n\n"
 
                     "تأكد من بيانات الدخول "
-                    "وتوفر منصة Moodle."
+                    "وتوفر Moodle."
                 ),
                 markup([
 
@@ -827,10 +1037,8 @@ async def ask_unlink(
             "━━━━━━━━━━━━━━━━━━\n\n"
 
             "سيتم حذف جلسة Moodle "
-            "المحفوظة في البوت.\n\n"
-
-            "قد يتم حذف بيانات تقدمك "
-            "الدراسي المرتبطة بالحساب.\n\n"
+            "المحفوظة في البوت، وقد يتم حذف "
+            "بيانات تقدمك الدراسي المرتبطة بها.\n\n"
 
             "هل أنت متأكد؟"
         ),
@@ -853,6 +1061,7 @@ async def ask_unlink(
     )
 
 
+@serialized
 async def unlink_command(
     update,
     context
@@ -863,19 +1072,19 @@ async def unlink_command(
 
     tg_id = update.effective_user.id
 
-    await delete_input_safely(
-        update,
-        context
-    )
-
     await ask_unlink(
         context,
         tg_id
     )
 
+    await delete_input_safely(
+        update,
+        context
+    )
+
 
 # ==========================================
-# MOODLE DATA LOADING
+# MOODLE DATA LOADERS
 # ==========================================
 
 def fetch_courses(tg_id, user):
@@ -886,48 +1095,32 @@ def fetch_courses(tg_id, user):
             user["moodle_id"]
         )
 
-    broadcast.sync_student_courses(
+    try:
 
-        tg_id,
+        broadcast.sync_student_courses(
 
-        user["moodle_id"],
+            tg_id,
 
-        courses
-    )
+            user["moodle_id"],
+
+            courses
+        )
+
+    except Exception as error:
+
+        logger.warning(
+            "Course sync: %s",
+            type(error).__name__
+        )
 
     return courses
 
 
-def fetch_course(user, cid):
+def fetch_modules(user, cid):
 
     with Moodle(user["token"]) as api:
 
-        courses = api.courses(
-            user["moodle_id"]
-        )
-
-        course = next(
-
-            (
-                item
-
-                for item in courses
-
-                if int(item["id"]) == cid
-            ),
-
-            None
-        )
-
-        if not course:
-
-            raise MoodleError(
-                "المادة غير متاحة."
-            )
-
-        modules = api.get_modules(cid)
-
-    return course, modules
+        return api.get_modules(cid)
 
 
 def fetch_assignments(user):
@@ -958,33 +1151,119 @@ def fetch_events(user):
 
 
 # ==========================================
+# CACHED COURSE DATA
+# ==========================================
+
+async def get_courses(
+    context,
+    tg_id,
+    user,
+    force=False
+):
+
+    return await cached_load(
+
+        context,
+
+        tg_id,
+
+        user,
+
+        "courses",
+
+        fetch_courses,
+
+        tg_id,
+
+        user,
+
+        title="جاري تحميل المواد",
+
+        force=force
+    )
+
+
+async def get_course(
+    context,
+    tg_id,
+    user,
+    cid,
+    force=False
+):
+
+    courses = await get_courses(
+
+        context,
+
+        tg_id,
+
+        user,
+
+        force=force
+    )
+
+    course = next(
+
+        (
+            item for item in courses
+
+            if int(item["id"]) == cid
+        ),
+
+        None
+    )
+
+    if not course:
+
+        raise MoodleError(
+            "المادة غير متاحة."
+        )
+
+    modules = await cached_load(
+
+        context,
+
+        tg_id,
+
+        user,
+
+        f"modules:{cid}",
+
+        fetch_modules,
+
+        user,
+
+        cid,
+
+        title="جاري تحميل محتوى المادة",
+
+        force=force
+    )
+
+    return course, modules
+
+
+# ==========================================
 # PAGINATION
 # ==========================================
 
 def paginate(items, page):
 
     maximum = max(
-
         0,
-
         (len(items) - 1) // PAGE_SIZE
     )
 
     page = min(
-
         max(0, int(page)),
-
         maximum
     )
 
     start = page * PAGE_SIZE
 
     return (
-
         items[start:start + PAGE_SIZE],
-
         page,
-
         maximum
     )
 
@@ -1003,7 +1282,6 @@ def navigation(
         row.append(
             button(
                 "◀ السابق",
-
                 f"v:{kind}:{cid}:{page - 1}"
             )
         )
@@ -1013,12 +1291,22 @@ def navigation(
         row.append(
             button(
                 "التالي ▶",
-
                 f"v:{kind}:{cid}:{page + 1}"
             )
         )
 
     return [row] if row else []
+
+
+def refresh_button(kind, cid=0):
+
+    return [
+
+        button(
+            "🔄 تحديث البيانات",
+            f"r:{kind}:{cid}"
+        )
+    ]
 
 
 # ==========================================
@@ -1029,19 +1317,15 @@ async def show_courses(
     context,
     tg_id,
     user,
-    page=0
+    page=0,
+    force=False
 ):
 
-    await ui.loading(
+    courses = await get_courses(
         context,
         tg_id,
-        "جاري تحميل المواد"
-    )
-
-    courses = await bg(
-        fetch_courses,
-        tg_id,
-        user
+        user,
+        force
     )
 
     items, page, maximum = paginate(
@@ -1067,6 +1351,7 @@ async def show_courses(
         rows.append([
 
             button(
+
                 "📘 " + short(
                     item["fullname"],
                     50
@@ -1089,7 +1374,12 @@ async def show_courses(
         )
     )
 
-    rows.append(home_button())
+    rows.extend([
+
+        refresh_button("courses"),
+
+        home_button()
+    ])
 
     await ui.render(
         context,
@@ -1100,7 +1390,7 @@ async def show_courses(
 
 
 # ==========================================
-# COURSE DASHBOARD
+# MODULE CLASSIFICATION
 # ==========================================
 
 def module_filter(module, kind):
@@ -1135,23 +1425,29 @@ def module_filter(module, kind):
     )
 
 
+# ==========================================
+# COURSE DASHBOARD
+# ==========================================
+
 async def show_course(
     context,
     tg_id,
     user,
-    cid
+    cid,
+    force=False
 ):
 
-    await ui.loading(
-        context,
-        tg_id,
-        "جاري تحميل المادة"
-    )
+    course, modules = await get_course(
 
-    course, modules = await bg(
-        fetch_course,
+        context,
+
+        tg_id,
+
         user,
-        cid
+
+        cid,
+
+        force
     )
 
     counts = {
@@ -1198,9 +1494,7 @@ async def show_course(
 
         filtered = [
 
-            item
-
-            for item in row
+            item for item in row
 
             if not (
                 item.callback_data or ""
@@ -1209,6 +1503,16 @@ async def show_course(
 
         if filtered:
             rows.append(filtered)
+
+    rows.insert(
+
+        max(0, len(rows) - 1),
+
+        refresh_button(
+            "course",
+            cid
+        )
+    )
 
     await ui.render(
         context,
@@ -1235,26 +1539,28 @@ async def show_modules(
     user,
     cid,
     kind,
-    page=0
+    page=0,
+    force=False
 ):
 
-    await ui.loading(
-        context,
-        tg_id,
-        "جاري تحميل المحتوى"
-    )
+    course, modules = await get_course(
 
-    course, modules = await bg(
-        fetch_course,
+        context,
+
+        tg_id,
+
         user,
-        cid
+
+        cid,
+
+        force
     )
 
     modules = [
 
-        m for m in modules
+        item for item in modules
 
-        if module_filter(m, kind)
+        if module_filter(item, kind)
     ]
 
     items, page, maximum = paginate(
@@ -1284,16 +1590,18 @@ async def show_modules(
 
     rows = []
 
-    for m in items:
+    for item in items:
 
-        _, icon, _ = radar.classify_module(m)
+        _, icon, _ = radar.classify_module(
+            item
+        )
 
         name = short(
-            m.get("name"),
+            item.get("name"),
             100
         )
 
-        mid = str(m["id"])
+        mid = str(item["id"])
 
         callback = f"file_{cid}_{mid}"
 
@@ -1307,17 +1615,14 @@ async def show_modules(
                 )
             ])
 
-        text += (
-            f"{icon} {name}\n\n"
-        )
+        text += f"{icon} {name}\n\n"
 
     if not items:
 
         text += "لا يوجد محتوى متاح."
 
     text += (
-        f"\nالصفحة: "
-        f"{page + 1}/{maximum + 1}"
+        f"\nالصفحة: {page + 1}/{maximum + 1}"
     )
 
     rows.extend(
@@ -1330,6 +1635,8 @@ async def show_modules(
     )
 
     rows.extend([
+
+        refresh_button(kind, cid),
 
         [
             button(
@@ -1353,14 +1660,22 @@ async def show_modules(
 # INDIVIDUAL MODULE
 # ==========================================
 
-def find_module(
+async def find_module(
+    context,
+    tg_id,
     user,
     cid,
     mid
 ):
 
-    course, modules = fetch_course(
+    course, modules = await get_course(
+
+        context,
+
+        tg_id,
+
         user,
+
         cid
     )
 
@@ -1392,21 +1707,21 @@ async def show_module(
     mid
 ):
 
-    await ui.loading(
-        context,
-        tg_id,
-        "جاري تحميل المحتوى"
-    )
+    course, module = await find_module(
 
-    course, module = await bg(
-        find_module,
+        context,
+
+        tg_id,
+
         user,
+
         cid,
+
         mid
     )
 
-    _, icon, label = (
-        radar.classify_module(module)
+    _, icon, label = radar.classify_module(
+        module
     )
 
     text = (
@@ -1429,7 +1744,6 @@ async def show_module(
 
             button(
                 "📥 تحميل الملف",
-
                 f"dl_{cid}_{mid}"
             )
         ])
@@ -1479,22 +1793,14 @@ async def show_module(
 # FILE DOWNLOAD
 # ==========================================
 
-def download_module(
-    user,
-    cid,
-    mid
-):
-
-    _, module = find_module(
-        user,
-        cid,
-        mid
-    )
+def download_module(user, module):
 
     with Moodle(user["token"]) as api:
 
         return api.download_file(
+
             module,
+
             Config.MAX_FILE_SIZE
         )
 
@@ -1507,6 +1813,19 @@ async def send_file(
     mid
 ):
 
+    _, module = await find_module(
+
+        context,
+
+        tg_id,
+
+        user,
+
+        cid,
+
+        mid
+    )
+
     await ui.loading(
         context,
         tg_id,
@@ -1514,14 +1833,18 @@ async def send_file(
     )
 
     result = await bg(
+
         download_module,
+
         user,
-        cid,
-        mid
+
+        module
     )
 
     allowed, reason = await bg(
+
         security.can_access,
+
         tg_id
     )
 
@@ -1532,6 +1855,18 @@ async def send_file(
             tg_id,
             reason
         )
+
+        return
+
+    current = await bg(
+        db.get_user,
+        tg_id
+    )
+
+    if (
+        not current
+        or current["moodle_id"] != user["moodle_id"]
+    ):
 
         return
 
@@ -1581,47 +1916,76 @@ STATUS = {
 }
 
 
+EVENT_LOADERS = {
+
+    "assign": fetch_assignments,
+
+    "quizzes": fetch_quizzes,
+
+    "calendar": fetch_events
+}
+
+
+EVENT_TITLES = {
+
+    "assign": "📝 الواجبات",
+
+    "quizzes": "⏱ الاختبارات",
+
+    "calendar": "📅 المواعيد الجامعية"
+}
+
+
+async def get_events(
+    context,
+    tg_id,
+    user,
+    kind,
+    force=False
+):
+
+    return await cached_load(
+
+        context,
+
+        tg_id,
+
+        user,
+
+        f"events:{kind}",
+
+        EVENT_LOADERS[kind],
+
+        user,
+
+        title="جاري تحميل المواعيد",
+
+        force=force
+    )
+
+
 async def show_events(
     context,
     tg_id,
     user,
     kind,
     cid=0,
-    page=0
+    page=0,
+    force=False
 ):
 
-    await ui.loading(
+    items = await get_events(
+
         context,
+
         tg_id,
-        "جاري تحميل المواعيد"
+
+        user,
+
+        kind,
+
+        force
     )
-
-    if kind == "assign":
-
-        items = await bg(
-            fetch_assignments,
-            user
-        )
-
-        title = "📝 الواجبات"
-
-    elif kind == "quizzes":
-
-        items = await bg(
-            fetch_quizzes,
-            user
-        )
-
-        title = "⏱ الاختبارات"
-
-    else:
-
-        items = await bg(
-            fetch_events,
-            user
-        )
-
-        title = "📅 المواعيد الجامعية"
 
     if cid:
 
@@ -1630,8 +1994,10 @@ async def show_events(
             item for item in items
 
             if str(
+
                 item.get("course_id")
                 or item.get("course")
+
             ) == str(cid)
         ]
 
@@ -1643,7 +2009,7 @@ async def show_events(
     )
 
     text = (
-        f"{title}\n"
+        f"{EVENT_TITLES[kind]}\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
 
         f"عدد النتائج: {count}\n\n"
@@ -1654,8 +2020,10 @@ async def show_events(
     for item in items:
 
         name = short(
+
             item.get("name")
             or item.get("fullname"),
+
             120
         )
 
@@ -1671,8 +2039,10 @@ async def show_events(
         )
 
         course_name = short(
+
             item.get("course_name")
             or item.get("course"),
+
             80
         )
 
@@ -1704,6 +2074,7 @@ async def show_events(
             rows.append([
 
                 button(
+
                     "📝 " + name[:40],
 
                     f"a_{item['id']}"
@@ -1731,8 +2102,7 @@ async def show_events(
         text += "لا توجد نتائج متاحة."
 
     text += (
-        f"\nالصفحة: "
-        f"{page + 1}/{maximum + 1}"
+        f"\nالصفحة: {page + 1}/{maximum + 1}"
     )
 
     rows.extend(
@@ -1741,6 +2111,13 @@ async def show_events(
             cid,
             page,
             maximum
+        )
+    )
+
+    rows.append(
+        refresh_button(
+            kind,
+            cid
         )
     )
 
@@ -1771,15 +2148,15 @@ async def show_assignment(
     aid
 ):
 
-    await ui.loading(
-        context,
-        tg_id,
-        "جاري تحميل الواجب"
-    )
+    assignments = await get_events(
 
-    assignments = await bg(
-        fetch_assignments,
-        user
+        context,
+
+        tg_id,
+
+        user,
+
+        "assign"
     )
 
     item = next(
@@ -1867,7 +2244,9 @@ def announcements_enabled(tg_id):
 
         cur.execute("""
             SELECT 1
+
             FROM admin_opt_out
+
             WHERE telegram_id = %s
         """, (tg_id,))
 
@@ -1885,7 +2264,9 @@ async def show_settings(
     )
 
     announcements = await bg(
+
         announcements_enabled,
+
         tg_id
     )
 
@@ -1948,8 +2329,11 @@ async def show_notification_history(
 ):
 
     records = await bg(
+
         db.get_last_notifications,
+
         tg_id,
+
         5
     )
 
@@ -2019,7 +2403,9 @@ def toggle_radar(admin_id):
         """)
 
     admin.audit(
+
         admin_id,
+
         "radar_setting_changed"
     )
 
@@ -2146,8 +2532,11 @@ async def route_admin(
     ):
 
         await clear_flow(
+
             context,
+
             tg_id,
+
             "broadcast"
         )
 
@@ -2168,8 +2557,11 @@ async def route_admin(
     )):
 
         await clear_flow(
+
             context,
+
             tg_id,
+
             "moderation"
         )
 
@@ -2179,8 +2571,6 @@ async def route_admin(
         )
 
         return
-
-    # Disable legacy direct-action routes.
 
     if data.startswith((
 
@@ -2197,8 +2587,11 @@ async def route_admin(
         return
 
     await clear_flow(
+
         context,
+
         tg_id,
+
         "admin"
     )
 
@@ -2252,9 +2645,117 @@ async def route_admin(
 
 
 # ==========================================
+# PAGINATED VIEW ROUTER
+# ==========================================
+
+async def open_view(
+
+    context,
+
+    tg_id,
+
+    user,
+
+    kind,
+
+    cid=0,
+
+    page=0,
+
+    force=False
+):
+
+    if kind == "courses":
+
+        await show_courses(
+
+            context,
+
+            tg_id,
+
+            user,
+
+            page,
+
+            force
+        )
+
+    elif kind == "course":
+
+        await show_course(
+
+            context,
+
+            tg_id,
+
+            user,
+
+            cid,
+
+            force
+        )
+
+    elif kind in (
+        "assign",
+        "quizzes",
+        "calendar"
+    ):
+
+        await show_events(
+
+            context,
+
+            tg_id,
+
+            user,
+
+            kind,
+
+            cid,
+
+            page,
+
+            force
+        )
+
+    elif kind in (
+        "files",
+        "lect",
+        "videos",
+        "announce"
+    ):
+
+        await show_modules(
+
+            context,
+
+            tg_id,
+
+            user,
+
+            cid,
+
+            kind,
+
+            page,
+
+            force
+        )
+
+    else:
+
+        await ui.show_error(
+            context,
+            tg_id,
+            "هذه الصفحة غير متاحة."
+        )
+
+
+# ==========================================
 # CALLBACK ROUTER
 # ==========================================
 
+@serialized
 async def callback_handler(
     update,
     context
@@ -2281,9 +2782,6 @@ async def callback_handler(
             query
         )
 
-        # Allow navigation from notification
-        # messages but reject obsolete actions.
-
         external_navigation = (
 
             data in (
@@ -2309,8 +2807,6 @@ async def callback_handler(
 
             return
 
-        # Account deletion remains available.
-
         if data == "confirm_unlink":
 
             await query.answer()
@@ -2319,6 +2815,8 @@ async def callback_handler(
                 db.unlink_user,
                 tg_id
             )
+
+            clear_cache(context)
 
             await clear_flow(
                 context,
@@ -2357,8 +2855,11 @@ async def callback_handler(
         ):
 
             await route_admin(
+
                 update,
+
                 context,
+
                 data
             )
 
@@ -2421,11 +2922,11 @@ async def callback_handler(
                     "لا نخزن كلمة المرور، "
                     "ونحفظ جلسة الدخول مشفرة.\n\n"
 
-                    "يمكنك فك الربط باستخدام /unlink.\n\n"
+                    "يمكنك فك الربط من إعدادات الحساب.\n\n"
 
                     "👨‍💻 تطوير: علي شبير\n"
 
-                    f"الإصدار: {Config.APP_VERSION}"
+                    f"الإصدار: {VERSION}"
                 ),
                 back()
             )
@@ -2477,18 +2978,27 @@ async def callback_handler(
         if study_route:
 
             await clear_flow(
+
                 context,
+
                 tg_id,
+
                 "study"
             )
 
             await study.handle_study_callback(
+
                 update,
+
                 context,
+
                 user
             )
 
             return
+
+        # Acknowledge the button before
+        # starting slow Moodle requests.
 
         await query.answer()
 
@@ -2510,9 +3020,13 @@ async def callback_handler(
             cid = int(data[2:])
 
             await show_course(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 cid
             )
 
@@ -2523,9 +3037,13 @@ async def callback_handler(
         ):
 
             await show_events(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 data
             )
 
@@ -2538,10 +3056,15 @@ async def callback_handler(
             )
 
             await show_events(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 "assign",
+
                 cid
             )
 
@@ -2554,10 +3077,15 @@ async def callback_handler(
             )
 
             await show_events(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 "quizzes",
+
                 cid
             )
 
@@ -2568,10 +3096,15 @@ async def callback_handler(
             )
 
             await show_module(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 int(cid),
+
                 mid
             )
 
@@ -2582,19 +3115,28 @@ async def callback_handler(
             )
 
             await send_file(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 int(cid),
+
                 mid
             )
 
         elif data.startswith("a_"):
 
             await show_assignment(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 data[2:]
             )
 
@@ -2614,10 +3156,15 @@ async def callback_handler(
             )
 
             await show_modules(
+
                 context,
+
                 tg_id,
+
                 user,
+
                 int(cid),
+
                 kind
             )
 
@@ -2627,49 +3174,41 @@ async def callback_handler(
                 ":"
             )
 
-            cid = int(cid)
+            await open_view(
 
-            page = int(page)
+                context,
 
-            if kind == "courses":
+                tg_id,
 
-                await show_courses(
-                    context,
-                    tg_id,
-                    user,
-                    page
-                )
+                user,
 
-            elif kind in (
-                "assign",
-                "quizzes",
-                "calendar"
-            ):
+                kind,
 
-                await show_events(
-                    context,
-                    tg_id,
-                    user,
-                    kind,
-                    cid,
-                    page
-                )
+                int(cid),
 
-            elif kind in (
-                "files",
-                "lect",
-                "videos",
-                "announce"
-            ):
+                int(page)
+            )
 
-                await show_modules(
-                    context,
-                    tg_id,
-                    user,
-                    cid,
-                    kind,
-                    page
-                )
+        elif data.startswith("r:"):
+
+            _, kind, cid = data.split(
+                ":"
+            )
+
+            await open_view(
+
+                context,
+
+                tg_id,
+
+                user,
+
+                kind,
+
+                int(cid),
+
+                force=True
+            )
 
         elif data == "account":
 
@@ -2678,17 +3217,24 @@ async def callback_handler(
             )
 
             await ui.render(
+
                 context,
+
                 tg_id,
+
                 text,
+
                 keyboard
             )
 
         elif data == "settings":
 
             await show_settings(
+
                 context,
+
                 tg_id,
+
                 user
             )
 
@@ -2697,15 +3243,13 @@ async def callback_handler(
             "notify_off"
         ):
 
-            enabled = data == "notify_on"
-
             await bg(
 
                 db.set_notifications,
 
                 tg_id,
 
-                int(enabled)
+                int(data == "notify_on")
             )
 
             user = await bg(
@@ -2714,8 +3258,11 @@ async def callback_handler(
             )
 
             await show_settings(
+
                 context,
+
                 tg_id,
+
                 user
             )
 
@@ -2734,15 +3281,20 @@ async def callback_handler(
             )
 
             await show_settings(
+
                 context,
+
                 tg_id,
+
                 user
             )
 
         elif data == "notify_history":
 
             await show_notification_history(
+
                 context,
+
                 tg_id
             )
 
@@ -2756,6 +3308,8 @@ async def callback_handler(
             )
 
     except SessionExpiredError:
+
+        clear_cache(context)
 
         await ui.render(
             context,
@@ -2779,8 +3333,11 @@ async def callback_handler(
     except MoodleError as error:
 
         await bg(
+
             security.record_error,
+
             "moodle",
+
             error
         )
 
@@ -2797,8 +3354,11 @@ async def callback_handler(
     except Exception as error:
 
         await bg(
+
             security.record_error,
+
             "interface",
+
             error
         )
 
@@ -2813,6 +3373,7 @@ async def callback_handler(
 # MESSAGE ROUTER
 # ==========================================
 
+@serialized
 async def message_handler(
     update,
     context
@@ -2835,12 +3396,16 @@ async def message_handler(
             return
 
         await bg(
+
             security.track_activity,
+
             tg_id
         )
 
         if await handle_link_message(
+
             update,
+
             context
         ):
             return
@@ -2886,6 +3451,8 @@ async def message_handler(
 
     except SessionExpiredError:
 
+        clear_cache(context)
+
         await ui.render(
             context,
             tg_id,
@@ -2896,8 +3463,11 @@ async def message_handler(
     except Exception as error:
 
         await bg(
+
             security.record_error,
+
             "telegram",
+
             error
         )
 
@@ -2940,6 +3510,42 @@ async def focus_job(context):
 
 
 # ==========================================
+# CACHE CLEANUP JOB
+# ==========================================
+
+async def cleanup_cache_job(context):
+
+    now = time.monotonic()
+
+    for user_data in list(
+        context.application.user_data.values()
+    ):
+
+        cache = user_data.get(
+            "moodle_cache"
+        )
+
+        if not cache:
+            continue
+
+        for key in list(cache):
+
+            if cache[key]["expires"] <= now:
+
+                cache.pop(
+                    key,
+                    None
+                )
+
+        if not cache:
+
+            user_data.pop(
+                "moodle_cache",
+                None
+            )
+
+
+# ==========================================
 # POST INITIALIZATION
 # ==========================================
 
@@ -2947,13 +3553,12 @@ async def post_init(application):
 
     global READY
 
+    # Only /start appears in the menu.
+
     await application.bot.set_my_commands([
 
-        ("start", "القائمة الرئيسية"),
+        ("start", "القائمة الرئيسية")
 
-        ("id", "رقم حسابك"),
-
-        ("unlink", "فك ربط الحساب")
     ])
 
     application.job_queue.run_repeating(
@@ -2989,10 +3594,31 @@ async def post_init(application):
         name="azhar_focus"
     )
 
+    application.job_queue.run_repeating(
+
+        cleanup_cache_job,
+
+        interval=60,
+
+        first=60,
+
+        name="azhar_cache_cleanup"
+    )
+
     READY = True
 
     print(
-        "AZHAR PLUS 2.0 READY",
+        f"AZHAR PLUS {VERSION} READY",
+        flush=True
+    )
+
+    print(
+        "Concurrent updates: 8",
+        flush=True
+    )
+
+    print(
+        "Smart cache: enabled",
         flush=True
     )
 
@@ -3030,7 +3656,7 @@ def initialize():
 
 
 # ==========================================
-# MAIN
+# MAIN APPLICATION
 # ==========================================
 
 def main():
@@ -3051,11 +3677,13 @@ def main():
 
         .token(Config.TOKEN)
 
-        .concurrent_updates(False)
+        .concurrent_updates(
+            MAX_CONCURRENT_UPDATES
+        )
 
-        .connection_pool_size(16)
+        .connection_pool_size(32)
 
-        .pool_timeout(30)
+        .pool_timeout(20)
 
         .post_init(post_init)
 
@@ -3118,7 +3746,7 @@ def main():
     )
 
     print(
-        "Starting AZHAR PLUS 2.0...",
+        f"Starting AZHAR PLUS {VERSION}...",
         flush=True
     )
 
