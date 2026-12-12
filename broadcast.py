@@ -3972,3 +3972,163 @@ async def handle_broadcast_message(
         )
 
         return True
+        # ==========================================
+# ADVANCED BROADCAST ACCESS CONTROL
+# ==========================================
+
+from database import database
+
+_account_original_recipients = get_recipients
+_account_original_allowed = recipient_allowed
+
+
+def filter_allowed_accounts(recipients):
+
+    if not recipients:
+        return []
+
+    telegram_ids = list({
+        int(item["telegram_id"])
+        for item in recipients
+    })
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT
+                u.telegram_id,
+                u.moodle_id
+
+            FROM users u
+
+            WHERE u.telegram_id = ANY(%s::BIGINT[])
+
+            AND NOT EXISTS (
+
+                SELECT 1
+
+                FROM active_admin_blocks b
+
+                WHERE b.telegram_id = u.telegram_id
+            )
+
+            AND NOT EXISTS (
+
+                SELECT 1
+
+                FROM active_account_restrictions r
+
+                WHERE r.moodle_id = u.moodle_id
+
+                AND (
+
+                    r.scope = 'moodle'
+
+                    OR (
+
+                        r.scope = 'pair'
+
+                        AND r.telegram_id = u.telegram_id
+                    )
+                )
+            )
+        """, (telegram_ids,))
+
+        allowed = {
+            row["telegram_id"]: row["moodle_id"]
+            for row in cur.fetchall()
+        }
+
+    return [
+        item for item in recipients
+
+        if item["telegram_id"] in allowed
+
+        and (
+            item.get("moodle_id") is None
+
+            or item["moodle_id"]
+                == allowed[item["telegram_id"]]
+        )
+    ]
+
+
+# ==========================================
+# FILTER BROADCAST RECIPIENTS
+# ==========================================
+
+def get_recipients(*args, **kwargs):
+
+    recipients = _account_original_recipients(
+        *args,
+        **kwargs
+    )
+
+    return filter_allowed_accounts(
+        recipients
+    )
+
+
+# ==========================================
+# VERIFY BEFORE DELIVERY
+# ==========================================
+
+def recipient_allowed(job):
+
+    if not _account_original_allowed(job):
+        return False
+
+    telegram_id = job["telegram_id"]
+
+    moodle_id = job.get("moodle_id")
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT 1
+
+            FROM users u
+
+            WHERE u.telegram_id = %s
+
+            AND (
+                %s::BIGINT IS NULL
+                OR u.moodle_id = %s
+            )
+
+            AND NOT EXISTS (
+
+                SELECT 1
+
+                FROM active_admin_blocks b
+
+                WHERE b.telegram_id = u.telegram_id
+            )
+
+            AND NOT EXISTS (
+
+                SELECT 1
+
+                FROM active_account_restrictions r
+
+                WHERE r.moodle_id = u.moodle_id
+
+                AND (
+
+                    r.scope = 'moodle'
+
+                    OR (
+
+                        r.scope = 'pair'
+
+                        AND r.telegram_id = u.telegram_id
+                    )
+                )
+            )
+        """, (
+            telegram_id,
+            moodle_id,
+            moodle_id
+        ))
+
+        return cur.fetchone() is not None
