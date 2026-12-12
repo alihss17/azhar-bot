@@ -1203,3 +1203,8 @@ def get_account_restriction(
             telegram_id,
             moodle_id
         )
+        _original_init_database = init_database
+
+def init_database():
+    _original_init_database()
+    init_account_services()
