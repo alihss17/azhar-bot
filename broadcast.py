@@ -2916,3 +2916,1059 @@ async def handle_broadcast_message(
         )
 
         return True
+        # ==========================================
+# AZHAR BROADCAST PLUS
+# LONG MESSAGES & MULTIPLE BUTTONS
+# ==========================================
+
+MAX_LONG_TEXT = 24000
+MAX_LINK_BUTTONS = 12
+
+ACTIVE_SCOPES = {
+    "active5": 300,
+    "active24": 86400
+}
+
+SCOPE_LABELS = {
+    "all": "جميع الطلاب المرتبطين",
+    "one": "طالب محدد",
+    "selected": "مجموعة مختارة",
+    "course": "طلاب مادة محددة",
+    "active5": "النشطون آخر 5 دقائق",
+    "active24": "النشطون آخر 24 ساعة"
+}
+
+
+# Preserve existing functions
+
+_original_recipients = get_recipients
+_original_allowed = recipient_allowed
+_original_callback = handle_broadcast_callback
+_original_message = handle_broadcast_message
+
+
+def text_size(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+# ==========================================
+# ACTIVE STUDENTS
+# ==========================================
+
+def get_recipients(
+    admin_id,
+    scope,
+    selected=None,
+    course_id=None,
+    expected_moodle_id=None
+):
+
+    require_admin(admin_id)
+
+    if scope not in ACTIVE_SCOPES:
+
+        return _original_recipients(
+            admin_id,
+            scope,
+            selected,
+            course_id,
+            expected_moodle_id
+        )
+
+    recipients = _original_recipients(
+        admin_id,
+        "all",
+        expected_moodle_id=expected_moodle_id
+    )
+
+    cutoff = (
+        int(time.time())
+        - ACTIVE_SCOPES[scope]
+    )
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT telegram_id
+            FROM user_activity
+            WHERE last_active >= %s
+        """, (cutoff,))
+
+        active = {
+            row["telegram_id"]
+            for row in cur.fetchall()
+        }
+
+    return [
+        user for user in recipients
+        if user["telegram_id"] in active
+    ]
+
+
+def recipient_allowed(job):
+
+    if not _original_allowed(job):
+        return False
+
+    scope = job["scope"]
+
+    if scope not in ACTIVE_SCOPES:
+        return True
+
+    cutoff = (
+        int(time.time())
+        - ACTIVE_SCOPES[scope]
+    )
+
+    with database() as cur:
+
+        cur.execute("""
+            SELECT 1
+            FROM user_activity
+            WHERE telegram_id = %s
+            AND last_active >= %s
+        """, (
+            job["telegram_id"],
+            cutoff
+        ))
+
+        return cur.fetchone() is not None
+
+
+# ==========================================
+# MULTIPLE URL BUTTONS
+# ==========================================
+
+def get_buttons(payload):
+
+    buttons = payload.get("button")
+
+    if not buttons:
+        return []
+
+    if isinstance(buttons, dict):
+        return [buttons]
+
+    return list(buttons)
+
+
+def build_message_keyboard(payload):
+
+    buttons = get_buttons(payload)
+
+    if not buttons:
+        return None
+
+    return K([
+        [
+            B(
+                item["label"],
+                url=item["url"]
+            )
+        ]
+        for item in buttons
+    ])
+
+
+# ==========================================
+# SPLIT LONG MESSAGES
+# ==========================================
+
+def split_long_text(text, limit=3800):
+
+    result = []
+
+    remaining = str(text or "")
+
+    while remaining:
+
+        size = 0
+        cut = 0
+
+        for index, char in enumerate(remaining):
+
+            size += 2 if ord(char) > 65535 else 1
+
+            if size > limit:
+                break
+
+            cut = index + 1
+
+        if cut == 0:
+            break
+
+        if cut < len(remaining):
+
+            boundary = max(
+                remaining.rfind("\n", 0, cut),
+                remaining.rfind(" ", 0, cut)
+            )
+
+            if boundary >= cut // 2:
+                cut = boundary + 1
+
+        part = remaining[:cut].strip()
+
+        if part:
+            result.append(part)
+
+        remaining = remaining[cut:]
+
+    return result
+
+
+# ==========================================
+# SEND LONG CONTENT
+# ==========================================
+
+async def deliver_parts(
+    bot,
+    target_id,
+    payload,
+    receipts
+):
+
+    keyboard = build_message_keyboard(
+        payload
+    )
+
+    text = payload.get("text", "")
+    kind = payload["kind"]
+
+    async def emit(method, **kwargs):
+
+        if receipts:
+            await asyncio.sleep(1.1)
+
+        message = await method(
+            chat_id=target_id,
+            **kwargs
+        )
+
+        receipts.append(message)
+
+    if kind != "text":
+
+        media_methods = {
+            "photo": bot.send_photo,
+            "video": bot.send_video,
+            "document": bot.send_document
+        }
+
+        method = media_methods[kind]
+
+        caption = (
+            text
+            if text_size(text) <= 1024
+            else ""
+        )
+
+        await emit(
+            method,
+            **{
+                kind: payload["file_id"],
+                "caption": caption,
+                "reply_markup": (
+                    keyboard
+                    if caption == text
+                    else None
+                )
+            }
+        )
+
+        if caption == text:
+            return
+
+    parts = split_long_text(text)
+
+    for index, part in enumerate(parts):
+
+        last = index == len(parts) - 1
+
+        await emit(
+            bot.send_message,
+            text=part,
+            reply_markup=(
+                keyboard if last else None
+            ),
+            disable_web_page_preview=True
+        )
+
+
+async def send_payload(
+    bot,
+    target_id,
+    payload
+):
+
+    receipts = []
+
+    try:
+
+        await deliver_parts(
+            bot,
+            target_id,
+            payload,
+            receipts
+        )
+
+        return receipts
+
+    except Exception:
+
+        # Do not retry an entire announcement
+        # after some parts were already sent.
+
+        if receipts:
+
+            raise TelegramError(
+                "Partial delivery; do not retry"
+            ) from None
+
+        raise
+
+
+# ==========================================
+# REMOVE TEMPORARY PREVIEWS
+# ==========================================
+
+async def delete_preview(
+    context,
+    admin_id,
+    draft
+):
+
+    ids = list(
+        draft.get("preview_ids", [])
+    )
+
+    old_id = draft.get("preview_id")
+
+    if old_id:
+        ids.append(old_id)
+
+    for message_id in set(ids):
+
+        try:
+
+            await safe_delete(
+                context,
+                admin_id,
+                message_id
+            )
+
+        except TelegramError:
+            pass
+
+    draft["preview_ids"] = []
+    draft["preview_id"] = None
+    draft["preview_ready"] = False
+
+
+# ==========================================
+# NEW BROADCAST MENU
+# ==========================================
+
+async def show_broadcast_menu(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    await clear_broadcast_draft(
+        context,
+        admin_id
+    )
+
+    context.user_data.pop(
+        "admin_step", None
+    )
+
+    context.user_data.pop(
+        "admin_draft", None
+    )
+
+    await render(
+        context,
+        admin_id,
+        (
+            "📢 AZHAR BROADCAST PLUS\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "مركز إدارة الرسائل والإعلانات\n\n"
+            "اختر جمهور الرسالة 👇"
+        ),
+        K([
+            [
+                B(
+                    "👥 جميع الطلاب المرتبطين",
+                    callback_data="bc_all"
+                )
+            ],
+            [
+                B(
+                    "🟢 النشطون آخر 5 دقائق",
+                    callback_data="bc_active5"
+                )
+            ],
+            [
+                B(
+                    "🕐 النشطون آخر 24 ساعة",
+                    callback_data="bc_active24"
+                )
+            ],
+            [
+                B(
+                    "👤 طالب محدد",
+                    callback_data="bc_one"
+                ),
+                B(
+                    "👥 مجموعة طلاب",
+                    callback_data="bc_selected"
+                )
+            ],
+            [
+                B(
+                    "📚 طلاب مادة محددة",
+                    callback_data="bc_courses"
+                )
+            ],
+            [
+                B(
+                    "📋 سجل حملات الإرسال",
+                    callback_data="bc_history"
+                )
+            ],
+            [
+                B(
+                    "↩ لوحة التحكم",
+                    callback_data="bc_admin"
+                )
+            ]
+        ])
+    )
+
+
+# ==========================================
+# LONG MESSAGE EDITOR
+# ==========================================
+
+async def show_compose(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    draft = get_draft(context)
+
+    if not draft:
+        return
+
+    await delete_preview(
+        context,
+        admin_id,
+        draft
+    )
+
+    set_step(context, "compose")
+
+    content = draft.get("text", "")
+
+    size = text_size(content)
+
+    text = (
+        "✍️ إنشاء إعلان جديد\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"🎯 الجمهور: "
+        f"{SCOPE_LABELS[draft['scope']]}\n\n"
+
+        f"📝 طول النص: "
+        f"{size}/{MAX_LONG_TEXT}\n\n"
+
+        f"📎 المرفق: "
+        f"{'موجود' if draft.get('file_id') else 'لا يوجد'}\n\n"
+
+        "أرسل النص على دفعة واحدة "
+        "أو عدة دفعات.\n\n"
+
+        "يمكنك إضافة صورة أو فيديو أو ملف.\n\n"
+
+        "اضغط معاينة عند الانتهاء."
+    )
+
+    if content:
+
+        text += (
+            "\n\nآخر جزء من النص:\n\n"
+            + content[-500:]
+        )
+
+    rows = []
+
+    if draft.get("kind"):
+
+        rows.append([
+            B(
+                "👁 معاينة الرسالة",
+                callback_data="bc_finish"
+            )
+        ])
+
+    rows.extend([
+        [
+            B(
+                "🗑 مسح المحتوى",
+                callback_data="bc_reset_content"
+            )
+        ],
+        [
+            B(
+                "❌ إلغاء",
+                callback_data="bc_menu"
+            )
+        ]
+    ])
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# FULL ANNOUNCEMENT PREVIEW
+# ==========================================
+
+async def show_preview(
+    context,
+    admin_id
+):
+
+    require_admin(admin_id)
+
+    draft = get_draft(context)
+
+    if not draft or not draft.get("kind"):
+        return
+
+    await delete_preview(
+        context,
+        admin_id,
+        draft
+    )
+
+    draft["recipients"] = (
+        await asyncio.to_thread(
+            get_recipients,
+            admin_id,
+            draft["scope"],
+            draft["selected"],
+            draft["course_id"]
+        )
+    )
+
+    draft["id"] = uuid.uuid4().hex[:16]
+
+    set_step(context, "preview")
+
+    receipts = []
+    ready = False
+
+    try:
+
+        await deliver_parts(
+            context.bot,
+            admin_id,
+            draft,
+            receipts
+        )
+
+        ready = bool(receipts)
+
+    except TelegramError:
+        ready = False
+
+    draft["preview_ids"] = [
+        message.message_id
+        for message in receipts
+    ]
+
+    draft["preview_ready"] = ready
+
+    count = len(draft["recipients"])
+
+    buttons = get_buttons(draft)
+
+    text = (
+        "👁 معاينة الإعلان\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"🎯 الجمهور: "
+        f"{SCOPE_LABELS[draft['scope']]}\n\n"
+
+        f"👥 المستلمون: {count}\n\n"
+
+        f"📝 طول النص: "
+        f"{text_size(draft['text'])}\n\n"
+
+        f"🔗 الأزرار: "
+        f"{len(buttons)}/{MAX_LINK_BUTTONS}\n\n"
+
+        f"📨 عدد أجزاء المعاينة: "
+        f"{len(receipts)}\n\n"
+    )
+
+    if draft.get("course_name"):
+
+        text += (
+            f"📚 المادة: "
+            f"{draft['course_name'][:150]}\n\n"
+        )
+
+    if ready:
+
+        text += (
+            "✅ تم عرض المعاينة "
+            "الفعلية في المحادثة."
+        )
+
+    else:
+
+        text += (
+            "⚠️ تعذرت المعاينة.\n"
+            "أعد المحاولة قبل الإرسال."
+        )
+
+    rows = []
+
+    if count and ready:
+
+        rows.append([
+            B(
+                f"✅ تأكيد الإرسال ({count})",
+                callback_data=(
+                    f"bc_confirm_{draft['id']}"
+                )
+            )
+        ])
+
+    if not count:
+        text += "\n\nلا يوجد مستلمون مؤهلون."
+
+    if len(buttons) < MAX_LINK_BUTTONS:
+
+        rows.append([
+            B(
+                "➕ إضافة أزرار وروابط",
+                callback_data="bc_button"
+            )
+        ])
+
+    if buttons:
+
+        rows.extend([
+            [
+                B(
+                    "🗑 حذف آخر زر",
+                    callback_data="bc_remove_button"
+                )
+            ],
+            [
+                B(
+                    "🗑 حذف جميع الأزرار",
+                    callback_data="bc_clear_buttons"
+                )
+            ]
+        ])
+
+    rows.extend([
+        [
+            B(
+                "➕ إضافة نص",
+                callback_data="bc_append"
+            ),
+            B(
+                "✏️ إعادة كتابة",
+                callback_data="bc_edit"
+            )
+        ],
+        [
+            B(
+                "🔄 تحديث المعاينة",
+                callback_data="bc_preview"
+            )
+        ],
+        [
+            B(
+                "❌ إلغاء الإرسال",
+                callback_data="bc_menu"
+            )
+        ]
+    ])
+
+    await render(
+        context,
+        admin_id,
+        text,
+        K(rows)
+    )
+
+
+# ==========================================
+# ADVANCED CALLBACK ROUTER
+# ==========================================
+
+async def handle_broadcast_callback(
+    update,
+    context
+):
+
+    query = update.callback_query
+
+    if not query:
+        return False
+
+    data = query.data or ""
+
+    new_routes = {
+        "bc_active5",
+        "bc_active24",
+        "bc_finish",
+        "bc_append",
+        "bc_edit",
+        "bc_button",
+        "bc_remove_button",
+        "bc_clear_buttons",
+        "bc_reset_content"
+    }
+
+    if data not in new_routes:
+
+        return await _original_callback(
+            update,
+            context
+        )
+
+    if not authorized(update):
+
+        await query.answer(
+            "غير مصرح لك.",
+            show_alert=True
+        )
+
+        return True
+
+    admin_id = update.effective_user.id
+
+    await query.answer()
+
+    if context.user_data.get("bc_step") == "queuing":
+        return True
+
+    if data in ("bc_active5", "bc_active24"):
+
+        await clear_broadcast_draft(
+            context,
+            admin_id
+        )
+
+        scope = data.removeprefix("bc_")
+
+        context.user_data["bc_draft"] = (
+            new_draft(scope)
+        )
+
+        await show_compose(
+            context,
+            admin_id
+        )
+
+        return True
+
+    draft = get_draft(context)
+
+    if not draft:
+
+        await show_broadcast_menu(
+            context,
+            admin_id
+        )
+
+        return True
+
+    if data == "bc_finish":
+
+        await show_preview(
+            context,
+            admin_id
+        )
+
+    elif data == "bc_append":
+
+        await show_compose(
+            context,
+            admin_id
+        )
+
+    elif data in (
+        "bc_edit",
+        "bc_reset_content"
+    ):
+
+        draft["text"] = ""
+        draft["kind"] = None
+        draft["file_id"] = None
+
+        await show_compose(
+            context,
+            admin_id
+        )
+
+    elif data == "bc_button":
+
+        if not draft.get("kind"):
+            return True
+
+        set_step(context, "plus_buttons")
+
+        await render(
+            context,
+            admin_id,
+            (
+                "🔗 إضافة أزرار للإعلان\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+
+                "اكتب كل زر في سطر منفصل "
+                "بهذا الشكل:\n\n"
+
+                "فتح المودل | "
+                "https://moodle.alazhar.edu.ps\n\n"
+
+                "مثال الصيغة:\n"
+                "اسم الزر | الرابط\n\n"
+
+                f"الحد الأقصى: "
+                f"{MAX_LINK_BUTTONS} زر."
+            ),
+            K([
+                [
+                    B(
+                        "↩ العودة للمعاينة",
+                        callback_data="bc_preview"
+                    )
+                ],
+                [
+                    B(
+                        "❌ إلغاء",
+                        callback_data="bc_menu"
+                    )
+                ]
+            ])
+        )
+
+    elif data == "bc_remove_button":
+
+        buttons = get_buttons(draft)
+
+        draft["button"] = buttons[:-1]
+
+        await show_preview(
+            context,
+            admin_id
+        )
+
+    elif data == "bc_clear_buttons":
+
+        draft["button"] = []
+
+        await show_preview(
+            context,
+            admin_id
+        )
+
+    return True
+
+
+# ==========================================
+# MULTI-PART MESSAGE INPUT
+# ==========================================
+
+async def handle_broadcast_message(
+    update,
+    context
+):
+
+    if not authorized(update):
+        return False
+
+    draft = get_draft(context)
+
+    step = context.user_data.get("bc_step")
+
+    if not draft or not update.message:
+
+        return await _original_message(
+            update,
+            context
+        )
+
+    if step not in (
+        "compose",
+        "plus_buttons"
+    ):
+
+        return await _original_message(
+            update,
+            context
+        )
+
+    admin_id = update.effective_user.id
+
+    message = update.message
+
+    try:
+
+        if step == "compose":
+
+            payload = extract_message(
+                message
+            )
+
+            old_text = draft.get("text", "")
+
+            new_text = payload.get("text", "")
+
+            combined = "\n\n".join(
+                part
+                for part in (old_text, new_text)
+                if part
+            )
+
+            if text_size(combined) > MAX_LONG_TEXT:
+
+                raise ValueError(
+                    "وصلت إلى الحد الأقصى للنص."
+                )
+
+            if payload["kind"] != "text":
+
+                if draft.get("file_id"):
+
+                    raise ValueError(
+                        "الإعلان يدعم مرفقاً واحداً. "
+                        "امسح المحتوى لتغييره."
+                    )
+
+                draft["kind"] = payload["kind"]
+
+                draft["file_id"] = (
+                    payload["file_id"]
+                )
+
+            elif not draft.get("kind"):
+
+                draft["kind"] = "text"
+
+            draft["text"] = combined
+
+            await delete_input(
+                update,
+                context
+            )
+
+            await show_compose(
+                context,
+                admin_id
+            )
+
+        elif step == "plus_buttons":
+
+            if not message.text:
+
+                raise ValueError(
+                    "أرسل أسماء الأزرار والروابط كنص."
+                )
+
+            lines = [
+                line.strip()
+                for line in message.text.splitlines()
+                if line.strip()
+            ]
+
+            buttons = get_buttons(draft)
+
+            if not lines:
+
+                raise ValueError(
+                    "أدخل زراً واحداً على الأقل."
+                )
+
+            if len(buttons) + len(lines) > MAX_LINK_BUTTONS:
+
+                raise ValueError(
+                    f"الحد الأقصى "
+                    f"{MAX_LINK_BUTTONS} زر."
+                )
+
+            new_buttons = [
+                parse_button(line)
+                for line in lines
+            ]
+
+            buttons.extend(new_buttons)
+
+            draft["button"] = buttons
+
+            await delete_input(
+                update,
+                context
+            )
+
+            await show_preview(
+                context,
+                admin_id
+            )
+
+        return True
+
+    except ValueError as error:
+
+        rows = []
+
+        if step == "compose":
+
+            rows.append([
+                B(
+                    "↩ العودة للمحتوى",
+                    callback_data="bc_append"
+                )
+            ])
+
+        else:
+
+            rows.append([
+                B(
+                    "↩ العودة للمعاينة",
+                    callback_data="bc_preview"
+                )
+            ])
+
+        rows.append([
+            B(
+                "❌ إلغاء",
+                callback_data="bc_menu"
+            )
+        ])
+
+        await render(
+            context,
+            admin_id,
+            f"⚠️ {error}\n\nحاول مرة أخرى.",
+            K(rows)
+        )
+
+        return True
