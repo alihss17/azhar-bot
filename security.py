@@ -72,7 +72,7 @@ def get_access_state(tg_id):
 
                 EXISTS (
                     SELECT 1
-                    FROM admin_blocks
+                    FROM active_admin_blocks
                     WHERE telegram_id = %s
                 ) AS blocked,
 
