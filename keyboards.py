@@ -5,41 +5,155 @@ from config import Config
 
 
 # ==========================================
-# AZHAR PLUS 2.0
+# AZHAR PLUS 2.1
 # KEYBOARD & INTERFACE ENGINE
 # ==========================================
 
+VERSION = "2.1.0"
+
+FEATURE_DEFAULTS = {
+    "grades": True,
+    "study": True,
+    "planner": True,
+    "flashcards": True,
+    "analytics": True,
+    "focus": True,
+    "ai": True,
+    "ai_chat": True,
+    "ai_pdf": True,
+    "ai_image": True,
+    "ai_voice": True,
+    "ai_lecture": True,
+    "ai_summary": True,
+    "ai_translate": True,
+    "ai_flashcards": True,
+    "ai_planner": True,
+    "smart_exam": True,
+    "exam_sos": True
+}
+
+
+# ==========================================
+# GENERAL HELPERS
+# ==========================================
 
 def is_admin(tg_id):
 
-    return (
-        tg_id is not None
-        and tg_id in Config.ADMIN_IDS
+    try:
+        return int(tg_id) in Config.ADMIN_IDS
+
+    except (ValueError, TypeError):
+        return False
+
+
+def button(text, data):
+
+    return B(
+        text=text,
+        callback_data=data
     )
 
+
+def url_button(text, url):
+
+    return B(
+        text=text,
+        url=url
+    )
+
+
+def keyboard(rows):
+
+    return K([
+        row for row in rows if row
+    ])
+
+
+def feature_enabled(features, name):
+
+    if features is None:
+
+        return FEATURE_DEFAULTS.get(
+            name, True
+        )
+
+    value = features.get(
+        name,
+        FEATURE_DEFAULTS.get(name, True)
+    )
+
+    if isinstance(value, str):
+
+        return value.lower() in (
+            "1",
+            "true",
+            "yes",
+            "on"
+        )
+
+    return bool(value)
+
+
+def ai_enabled(features=None):
+
+    return bool(
+        Config.AI_ENABLED
+        and Config.AI_API_KEY
+        and Config.AI_MODEL
+        and feature_enabled(features, "ai")
+    )
+
+
+def ai_feature_enabled(features, name):
+
+    return (
+        ai_enabled(features)
+        and feature_enabled(features, name)
+    )
+
+
+def short(value, limit=60):
+
+    return str(
+        value or ""
+    ).strip()[:limit]
+
+
+# ==========================================
+# NAVIGATION BUTTONS
+# ==========================================
 
 def back_button():
 
     return [
-        B(
-            "🏠 القائمة الرئيسية",
-            callback_data="home"
+        button(
+            "🏠 الرئيسية",
+            "home"
         )
     ]
 
 
 def back_menu():
 
-    return K([back_button()])
+    return keyboard([
+        back_button()
+    ])
+
+
+def back_to(text, data):
+
+    return [
+        button(text, data)
+    ]
 
 
 def cancel_kb():
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "❌ إلغاء",
-                callback_data="cancel_link"
+                "cancel_link"
             )
         ]
     ])
@@ -47,173 +161,309 @@ def cancel_kb():
 
 def session_expired_kb():
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "🔄 إعادة ربط الحساب",
-                callback_data="relink"
+                "relink"
+            )
+        ],
+        [
+            button(
+                "🎧 الدعم والمساعدة",
+                "sup_menu"
             )
         ],
         back_button()
     ])
 
 
+def support_button():
+
+    return [
+        button(
+            "🎧 الدعم والمساعدة",
+            "sup_menu"
+        )
+    ]
+
+
+def study_back():
+
+    return [
+        [
+            button(
+                "↩ مركز الدراسة",
+                "study"
+            )
+        ],
+        back_button()
+    ]
+
+
+def ai_back():
+
+    return [
+        [
+            button(
+                "↩ Azhar Intelligence",
+                "ai"
+            )
+        ],
+        back_button()
+    ]
+
+
+def admin_back():
+
+    return [
+        [
+            button(
+                "↩ مركز التحكم",
+                "admin"
+            )
+        ],
+        back_button()
+    ]
+
+
+# ==========================================
+# PAGINATION
+# ==========================================
+
+def pagination(page, maximum, prefix):
+
+    row = []
+
+    if page > 0:
+
+        row.append(
+            button(
+                "◀ السابق",
+                f"{prefix}{page - 1}"
+            )
+        )
+
+    if page < maximum:
+
+        row.append(
+            button(
+                "التالي ▶",
+                f"{prefix}{page + 1}"
+            )
+        )
+
+    return [row] if row else []
+
+
 # ==========================================
 # MAIN MENU
 # ==========================================
 
-def main_menu(user=None, tg_id=None):
+def main_menu(
+    user=None,
+    tg_id=None,
+    features=None
+):
+
+    rows = []
 
     if not user:
 
         text = (
-            "🎓 AZHAR PLUS 2.0\n"
+            "🎓 Azhar Plus 2.1\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            "أهلاً بك في مساعدك الجامعي الذكي!\n\n"
-            "✨ تجربة جامعية مختلفة بالكامل.\n\n"
-            "📚 متابعة المواد والمحاضرات\n"
-            "📝 متابعة الواجبات والاختبارات\n"
-            "🤖 مساعد بالذكاء الاصطناعي\n"
-            "🧠 اختبارات تدريبية ذكية\n"
-            "📅 تنظيم جدولك الدراسي\n"
-            "📊 تحليل إنجازك الدراسي\n"
-            "🔔 إشعارات وتذكيرات تلقائية\n\n"
-            "اربط حسابك الجامعي للبدء 👇\n\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "جامعة الأزهر - غزة\n"
-            "خدمة طلابية غير رسمية\n"
-            "👨‍💻 تطوير: علي شبير"
+
+            "أهلاً بك 👋\n\n"
+
+            "اربط حسابك الجامعي للبدء."
         )
-
-        rows = [
-            [
-                B(
-                    "🔗 ربط حسابي",
-                    callback_data="link"
-                )
-            ],
-            [
-                B(
-                    "❓ كيف أبدأ؟",
-                    callback_data="help"
-                )
-            ],
-            [
-                B(
-                    "ℹ️ عن Azhar Plus",
-                    callback_data="about"
-                )
-            ]
-        ]
-
-    else:
-
-        name = str(
-            user.get("fullname", "طالب")
-        )
-
-        text = (
-            "🎓 AZHAR PLUS 2.0\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"أهلاً وسهلاً بك، {name} 👋\n\n"
-            "✅ حسابك الجامعي مرتبط\n\n"
-            "مساعدك الجامعي الذكي.\n"
-            "كل ما تحتاجه للدراسة في مكان واحد.\n\n"
-            "✨ ماذا تريد أن تنجز اليوم؟\n\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "AZHAR INTELLIGENCE"
-        )
-
-        rows = []
-
-        if Config.AI_ENABLED:
-
-            rows.append([
-                B(
-                    "✨ AZHAR AI",
-                    callback_data="ai"
-                )
-            ])
 
         rows.extend([
             [
-                B(
-                    "📚 موادي",
-                    callback_data="courses"
-                ),
-                B(
-                    "📝 واجباتي",
-                    callback_data="assign"
+                button(
+                    "🔗 ربط حسابي",
+                    "link"
                 )
             ],
             [
-                B(
-                    "⏱ اختباراتي",
-                    callback_data="quizzes"
+                button(
+                    "❓ المساعدة",
+                    "help"
                 ),
-                B(
-                    "📅 المواعيد",
-                    callback_data="calendar"
+                button(
+                    "ℹ️ عن البوت",
+                    "about"
                 )
             ],
-            [
-                B(
-                    "🧠 اختبر نفسك",
-                    callback_data="smart_exam"
-                ),
-                B(
-                    "🗓 جدولي الذكي",
-                    callback_data="planner"
+            support_button()
+        ])
+
+    else:
+
+        fullname = short(
+            user.get("fullname") or "طالب",
+            150
+        )
+
+        first_name = (
+            fullname.split()[0]
+            if fullname else "طالب"
+        )
+
+        text = (
+            "🎓 Azhar Plus 2.1\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            f"أهلاً بك، {first_name} 👋"
+        )
+
+        if ai_enabled(features):
+
+            rows.append([
+                button(
+                    "✨ AZHAR INTELLIGENCE",
+                    "ai"
                 )
-            ],
-            [
-                B(
-                    "📊 مستواي الدراسي",
-                    callback_data="analytics"
-                ),
-                B(
-                    "📖 بطاقات المراجعة",
-                    callback_data="flashcards"
+            ])
+
+        rows.append([
+            button("📚 موادي", "courses"),
+            button("📝 واجباتي", "assign")
+        ])
+
+        row = [
+            button("📋 اختباراتي", "quizzes")
+        ]
+
+        if feature_enabled(features, "grades"):
+
+            row.append(
+                button("📊 علاماتي", "grades")
+            )
+
+        rows.append(row)
+
+        row = [
+            button("📅 التقويم", "calendar")
+        ]
+
+        if feature_enabled(features, "planner"):
+
+            row.append(
+                button(
+                    "🗓 جدولي الدراسي",
+                    "st_planner"
                 )
-            ],
-            [
-                B(
-                    "🎯 وضع التركيز",
-                    callback_data="focus"
-                ),
-                B(
+            )
+
+        rows.append(row)
+
+        row = []
+
+        if feature_enabled(features, "study"):
+
+            row.append(
+                button(
+                    "📖 متابعة المحاضرات",
+                    "study"
+                )
+            )
+
+        if feature_enabled(features, "flashcards"):
+
+            row.append(
+                button(
+                    "🧠 بطاقات المراجعة",
+                    "st_cards"
+                )
+            )
+
+        if row:
+            rows.append(row)
+
+        row = []
+
+        if ai_feature_enabled(
+            features,
+            "smart_exam"
+        ):
+
+            row.append(
+                button(
+                    "🎯 اختبر نفسك",
+                    "smart_exam"
+                )
+            )
+
+        if ai_feature_enabled(
+            features,
+            "exam_sos"
+        ):
+
+            row.append(
+                button(
                     "🚨 طوارئ الامتحان",
-                    callback_data="exam_sos"
+                    "exam_sos"
                 )
-            ],
+            )
+
+        if row:
+            rows.append(row)
+
+        row = []
+
+        if feature_enabled(features, "analytics"):
+
+            row.append(
+                button(
+                    "📈 إحصائياتي",
+                    "analytics"
+                )
+            )
+
+        if feature_enabled(features, "focus"):
+
+            row.append(
+                button(
+                    "⏱ وضع التركيز",
+                    "focus"
+                )
+            )
+
+        if row:
+            rows.append(row)
+
+        rows.extend([
             [
-                B(
+                button(
                     "🔔 الإشعارات",
-                    callback_data="settings"
+                    "settings"
                 ),
-                B(
-                    "⚙️ حسابي",
-                    callback_data="account"
+                button(
+                    "👤 حسابي",
+                    "account"
                 )
             ],
             [
-                B(
+                url_button(
                     "🌐 منصة Moodle",
-                    url=Config.MOODLE_URL
+                    Config.MOODLE_URL
                 )
-            ]
+            ],
+            support_button()
         ])
 
     if is_admin(tg_id):
 
         rows.append([
-            B(
-                "🛡 لوحة تحكم المطور",
-                callback_data="admin"
+            button(
+                "🛡 مركز التحكم",
+                "admin"
             )
         ])
 
-    return text, K(rows)
+    return text, keyboard(rows)
 
 
 # ==========================================
@@ -222,9 +472,15 @@ def main_menu(user=None, tg_id=None):
 
 def account_menu(user):
 
-    name = user.get(
-        "fullname",
-        "غير معروف"
+    name = short(
+        user.get("fullname") or "غير معروف",
+        150
+    )
+
+    number = short(
+        user.get("university_number")
+        or "غير متوفر",
+        50
     )
 
     notifications = (
@@ -234,49 +490,277 @@ def account_menu(user):
     )
 
     text = (
-        "⚙️ حسابي\n"
+        "👤 حسابي الجامعي\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤 الاسم: {name}\n\n"
+
+        f"الاسم: {name}\n\n"
+
+        f"🎓 الرقم الجامعي: {number}\n\n"
+
         "🔗 حالة الربط: مرتبط\n\n"
+
         f"🔔 الإشعارات: {notifications}\n\n"
-        f"📱 الإصدار: {Config.APP_VERSION}"
+
+        f"📱 الإصدار: {VERSION}"
     )
 
-    return text, K([
+    return text, keyboard([
         [
-            B(
+            button(
                 "🔔 إعدادات الإشعارات",
-                callback_data="settings"
+                "settings"
             )
         ],
         [
-            B(
+            button(
                 "📊 إحصائياتي",
-                callback_data="analytics"
+                "analytics"
             )
         ],
         [
-            B(
+            button(
                 "🔄 إعادة ربط الحساب",
-                callback_data="relink"
+                "relink"
             )
         ],
         [
-            B(
+            button(
                 "🔓 فك الربط",
-                callback_data="unlink"
+                "unlink"
             )
         ],
         [
-            B(
+            button(
                 "🔒 الخصوصية والأمان",
-                callback_data="privacy"
+                "privacy"
+            ),
+            button(
+                "ℹ️ عن البوت",
+                "about"
+            )
+        ],
+        support_button(),
+        back_button()
+    ])
+
+
+# ==========================================
+# AZHAR INTELLIGENCE
+# ==========================================
+
+def ai_menu(
+    features=None,
+    capabilities=None
+):
+
+    if not ai_enabled(features):
+
+        return (
+            "✨ AZHAR INTELLIGENCE\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "الخدمة غير مفعلة حالياً.",
+            back_menu()
+        )
+
+    if capabilities is None:
+
+        from ai_engine import capabilities as get_caps
+
+        capabilities = get_caps()
+
+    rows = []
+
+    text = (
+        "✨ AZHAR INTELLIGENCE\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "مساعدك الجامعي الذكي.\n\n"
+
+        "اختر الخدمة التي تريد استخدامها."
+    )
+
+    if ai_feature_enabled(features, "ai_chat"):
+
+        rows.append([
+            button(
+                "💬 المحادثة الذكية",
+                "ai_chat"
+            )
+        ])
+
+    row = []
+
+    if ai_feature_enabled(features, "ai_pdf"):
+
+        row.append(
+            button(
+                "📄 تحليل PDF",
+                "ai_pdf"
+            )
+        )
+
+    if (
+        capabilities.get("vision")
+        and ai_feature_enabled(features, "ai_image")
+    ):
+
+        row.append(
+            button(
+                "📷 تحليل الصور",
+                "ai_image"
+            )
+        )
+
+    if row:
+        rows.append(row)
+
+    row = []
+
+    if ai_feature_enabled(features, "ai_lecture"):
+
+        row.append(
+            button(
+                "📚 شرح المحاضرات",
+                "ai_lecture"
+            )
+        )
+
+    if ai_feature_enabled(features, "ai_summary"):
+
+        row.append(
+            button(
+                "📝 التلخيص",
+                "ai_summary"
+            )
+        )
+
+    if row:
+        rows.append(row)
+
+    row = []
+
+    if ai_feature_enabled(features, "ai_translate"):
+
+        row.append(
+            button(
+                "🌐 الترجمة",
+                "ai_translate"
+            )
+        )
+
+    if (
+        capabilities.get("audio")
+        and ai_feature_enabled(features, "ai_voice")
+    ):
+
+        row.append(
+            button(
+                "🎙 المساعد الصوتي",
+                "ai_voice"
+            )
+        )
+
+    if row:
+        rows.append(row)
+
+    if ai_feature_enabled(features, "smart_exam"):
+
+        rows.append([
+            button(
+                "🎯 إنشاء اختبار ذكي",
+                "smart_exam"
+            )
+        ])
+
+    if (
+        feature_enabled(features, "flashcards")
+        and ai_feature_enabled(features, "ai_flashcards")
+    ):
+
+        rows.append([
+            button(
+                "🧠 إنشاء بطاقات بالذكاء الاصطناعي",
+                "ai_flashcards"
+            )
+        ])
+
+    if (
+        feature_enabled(features, "planner")
+        and ai_feature_enabled(features, "ai_planner")
+    ):
+
+        rows.append([
+            button(
+                "🗓 مساعد التخطيط الدراسي",
+                "ai_planner"
+            )
+        ])
+
+    if ai_feature_enabled(features, "exam_sos"):
+
+        rows.append([
+            button(
+                "🚨 طوارئ الامتحان",
+                "exam_sos"
+            )
+        ])
+
+    rows.extend([
+        [
+            button(
+                "📊 استخدامي اليومي",
+                "ai_usage"
             )
         ],
         [
-            B(
-                "ℹ️ عن البوت",
-                callback_data="about"
+            button(
+                "🔒 خصوصية الذكاء الاصطناعي",
+                "ai_privacy"
+            )
+        ],
+        back_button()
+    ])
+
+    return text, keyboard(rows)
+
+
+# ==========================================
+# AI CONSENT
+# ==========================================
+
+def ai_consent_menu():
+
+    text = (
+        "🔒 خصوصية Azhar Intelligence\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        "تعتمد الخدمة على مزود Groq "
+        "لمعالجة المحتوى بالذكاء الاصطناعي.\n\n"
+
+        "قد يتم إرسال النصوص أو محتوى الملفات "
+        "أو الصور أو التسجيلات التي تختارها "
+        "إلى مزود الخدمة لمعالجتها.\n\n"
+
+        "لا ترسل كلمات مرور أو بيانات حساسة "
+        "أو معلومات شخصية غير ضرورية.\n\n"
+
+        "لا يتم إرسال بيانات ربط حسابك الجامعي "
+        "أو مفاتيح الوصول إلى نموذج الذكاء الاصطناعي.\n\n"
+
+        "هل توافق على معالجة المحتوى؟"
+    )
+
+    return text, keyboard([
+        [
+            button(
+                "✅ أوافق على المعالجة",
+                "ai_consent_yes"
+            )
+        ],
+        [
+            button(
+                "❌ لا أوافق",
+                "ai_consent_no"
             )
         ],
         back_button()
@@ -284,72 +768,56 @@ def account_menu(user):
 
 
 # ==========================================
-# AZHAR AI MENU
+# AI INPUT MODES
 # ==========================================
 
-def ai_menu():
+def ai_source_menu(mode):
 
-    text = (
-        "✨ AZHAR INTELLIGENCE\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "مرحباً بك في مساعدك الجامعي الذكي!\n\n"
-        "اختر الطريقة التي تريد أن أساعدك بها.\n\n"
-        "💡 تعلّم، افهم، راجع، واختبر نفسك."
-    )
+    allowed = {
+        "exam",
+        "flashcards",
+        "lecture",
+        "summary",
+        "translate",
+        "sos"
+    }
 
-    return text, K([
+    if mode not in allowed:
+
+        raise ValueError(
+            "Unsupported AI source mode"
+        )
+
+    return keyboard([
         [
-            B(
-                "💬 تحدث مع الذكاء الاصطناعي",
-                callback_data="ai_chat"
+            button(
+                "✍️ إرسال نص",
+                f"ai_source_{mode}_text"
             )
         ],
         [
-            B(
-                "📄 تحليل ملف PDF",
-                callback_data="ai_pdf"
-            ),
-            B(
-                "📷 تحليل صورة",
-                callback_data="ai_image"
+            button(
+                "📄 رفع ملف PDF",
+                f"ai_source_{mode}_pdf"
             )
         ],
         [
-            B(
-                "📚 شرح محاضرة",
-                callback_data="ai_lecture"
-            ),
-            B(
-                "📝 تلخيص محاضرة",
-                callback_data="ai_summary"
+            button(
+                "📚 اختيار محتوى من موادي",
+                f"ai_source_{mode}_course"
             )
         ],
+        *ai_back()
+    ])
+
+
+def ai_result_menu():
+
+    return keyboard([
         [
-            B(
-                "🌐 ترجمة المحتوى",
-                callback_data="ai_translate"
-            ),
-            B(
-                "🎙 مساعد صوتي",
-                callback_data="ai_voice"
-            )
-        ],
-        [
-            B(
-                "🧠 إنشاء اختبار ذكي",
-                callback_data="smart_exam"
-            )
-        ],
-        [
-            B(
-                "🚨 طوارئ الامتحان",
-                callback_data="exam_sos"
-            )
-        ],
-        [
-            B(
-                "📊 استخدامي للذكاء الاصطناعي",
-                callback_data="ai_usage"
+            button(
+                "✨ سؤال أو طلب جديد",
+                "ai"
             )
         ],
         back_button()
@@ -360,7 +828,11 @@ def ai_menu():
 # COURSE MENU
 # ==========================================
 
-def course_menu(course_id, counts=None):
+def course_menu(
+    course_id,
+    counts=None,
+    features=None
+):
 
     counts = counts or {}
 
@@ -375,63 +847,239 @@ def course_menu(course_id, counts=None):
 
     rows = [
         [
-            B(
+            button(
                 f"📄 الملفات ({files})",
-                callback_data=f"files_{cid}"
+                f"files_{cid}"
             ),
-            B(
-                f"🎥 المحاضرات ({lectures})",
-                callback_data=f"lect_{cid}"
+            button(
+                f"📚 المحاضرات ({lectures})",
+                f"lect_{cid}"
             )
         ],
         [
-            B(
+            button(
                 f"🎬 الفيديوهات ({videos})",
-                callback_data=f"videos_{cid}"
+                f"videos_{cid}"
             ),
-            B(
+            button(
                 f"📢 الإعلانات ({announcements})",
-                callback_data=f"announce_{cid}"
+                f"announce_{cid}"
             )
         ],
         [
-            B(
+            button(
                 f"📝 الواجبات ({assignments})",
-                callback_data=f"assign_course_{cid}"
+                f"assign_course_{cid}"
             ),
-            B(
-                f"⏱ الاختبارات ({quizzes})",
-                callback_data=f"qcourse_{cid}"
+            button(
+                f"📋 الاختبارات ({quizzes})",
+                f"qcourse_{cid}"
             )
         ]
     ]
 
-    if Config.AI_ENABLED:
+    row = []
+
+    if feature_enabled(features, "grades"):
+
+        row.append(
+            button(
+                "📊 علامات المادة",
+                f"grades_course_{cid}"
+            )
+        )
+
+    if feature_enabled(features, "study"):
+
+        row.append(
+            button(
+                "📈 تقدمي في المادة",
+                f"progress_{cid}"
+            )
+        )
+
+    if row:
+        rows.append(row)
+
+    if ai_enabled(features):
 
         rows.append([
-            B(
+            button(
                 "✨ مساعد المادة الذكي",
-                callback_data=f"ai_course_{cid}"
+                f"ai_course_{cid}"
             )
         ])
 
     rows.extend([
         [
-            B(
-                "📊 تقدمي في المادة",
-                callback_data=f"progress_{cid}"
-            )
-        ],
-        [
-            B(
+            button(
                 "↩ العودة لموادي",
-                callback_data="courses"
+                "courses"
             )
         ],
         back_button()
     ])
 
-    return K(rows)
+    return keyboard(rows)
+
+
+# ==========================================
+# COURSE AI MENU
+# ==========================================
+
+def course_ai_menu(course_id):
+
+    cid = int(course_id)
+
+    return keyboard([
+        [
+            button(
+                "📚 شرح محتوى المادة",
+                f"ai_courseact_{cid}_lecture"
+            )
+        ],
+        [
+            button(
+                "📝 تلخيص المحتوى",
+                f"ai_courseact_{cid}_summary"
+            )
+        ],
+        [
+            button(
+                "🧠 إنشاء بطاقات مراجعة",
+                f"ai_courseact_{cid}_flashcards"
+            )
+        ],
+        [
+            button(
+                "🎯 إنشاء اختبار تدريبي",
+                f"ai_courseact_{cid}_exam"
+            )
+        ],
+        [
+            button(
+                "↩ العودة للمادة",
+                f"c_{cid}"
+            )
+        ],
+        back_button()
+    ])
+
+
+# ==========================================
+# GRADES MENU
+# ==========================================
+
+def grades_menu(
+    courses,
+    page=0,
+    page_size=6
+):
+
+    courses = list(courses or [])
+
+    page_size = max(
+        1, min(int(page_size), 10)
+    )
+
+    maximum = max(
+        0,
+        (len(courses) - 1) // page_size
+    )
+
+    page = min(
+        max(0, int(page)),
+        maximum
+    )
+
+    rows = []
+
+    start = page * page_size
+
+    for item in courses[start:start + page_size]:
+
+        cid = int(
+            item.get("course_id")
+            or item["id"]
+        )
+
+        name = short(
+            item.get("course_name")
+            or item.get("fullname")
+            or "مادة",
+            40
+        )
+
+        grade = item.get("grade")
+
+        grade_text = (
+            "—" if grade is None
+            else short(grade, 15)
+        )
+
+        rows.append([
+            button(
+                f"📊 {name} | {grade_text}",
+                f"grades_course_{cid}"
+            )
+        ])
+
+    rows.extend(
+        pagination(
+            page,
+            maximum,
+            "grades_page_"
+        )
+    )
+
+    rows.extend([
+        [
+            button(
+                "🔄 تحديث العلامات",
+                "grades_refresh"
+            )
+        ],
+        back_button()
+    ])
+
+    return keyboard(rows)
+
+
+def grade_course_menu(
+    course_id,
+    page=0,
+    maximum=0
+):
+
+    cid = int(course_id)
+
+    rows = pagination(
+        page,
+        maximum,
+        f"grades_detail_{cid}_"
+    )
+
+    rows.extend([
+        [
+            button(
+                "🔄 تحديث",
+                f"grades_course_{cid}"
+            )
+        ],
+        [
+            button(
+                "↩ جميع العلامات",
+                "grades"
+            ),
+            button(
+                "📚 فتح المادة",
+                f"c_{cid}"
+            )
+        ],
+        back_button()
+    ])
+
+    return keyboard(rows)
 
 
 # ==========================================
@@ -440,29 +1088,142 @@ def course_menu(course_id, counts=None):
 
 def exam_menu():
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "🧠 إنشاء اختبار جديد",
-                callback_data="exam_create"
+                "exam_create"
             )
         ],
         [
-            B(
-                "🎯 اختبر نقاط ضعفك",
-                callback_data="exam_weakness"
+            button(
+                "🎯 مراجعة نقاط الضعف",
+                "exam_weakness"
             )
         ],
         [
-            B(
+            button(
                 "⏱ محاكاة امتحان",
-                callback_data="exam_simulation"
+                "exam_simulation"
             )
         ],
         [
-            B(
+            button(
                 "📊 نتائج اختباراتي",
-                callback_data="exam_results"
+                "st_results_0"
+            )
+        ],
+        *ai_back()
+    ])
+
+
+def exam_count_menu():
+
+    return keyboard([
+        [
+            button("5 أسئلة", "exam_count_5"),
+            button("10 أسئلة", "exam_count_10")
+        ],
+        [
+            button("15 سؤالاً", "exam_count_15"),
+            button("20 سؤالاً", "exam_count_20")
+        ],
+        [
+            button(
+                "↩ العودة",
+                "smart_exam"
+            )
+        ]
+    ])
+
+
+def exam_difficulty_menu():
+
+    return keyboard([
+        [
+            button("🟢 سهلة", "exam_level_easy"),
+            button("🟡 متوسطة", "exam_level_medium")
+        ],
+        [
+            button("🔴 صعبة", "exam_level_hard"),
+            button("🎲 متنوعة", "exam_level_mixed")
+        ],
+        [
+            button(
+                "❌ إلغاء",
+                "smart_exam"
+            )
+        ]
+    ])
+
+
+def exam_question_menu(
+    attempt_key,
+    question_index,
+    options=None
+):
+
+    key = str(attempt_key)
+
+    index = int(question_index)
+
+    labels = ["A", "B", "C", "D"]
+
+    rows = []
+
+    for choice, label in enumerate(labels):
+
+        text = f"اختيار {label}"
+
+        if options and len(options) == 4:
+
+            text = (
+                f"{label}. "
+                f"{short(options[choice], 40)}"
+            )
+
+        rows.append([
+            button(
+                text,
+                f"exam_answer_{key}_{index}_{choice}"
+            )
+        ])
+
+    rows.append([
+        button(
+            "❌ إلغاء الاختبار",
+            "exam_cancel_ask"
+        )
+    ])
+
+    return keyboard(rows)
+
+
+def exam_result_menu():
+
+    return keyboard([
+        [
+            button(
+                "📖 مراجعة الإجابات",
+                "exam_review_0"
+            )
+        ],
+        [
+            button(
+                "🎯 نقاط الضعف",
+                "exam_weakness"
+            )
+        ],
+        [
+            button(
+                "🔄 اختبار جديد",
+                "exam_create"
+            )
+        ],
+        [
+            button(
+                "📊 سجل النتائج",
+                "st_results_0"
             )
         ],
         back_button()
@@ -470,48 +1231,135 @@ def exam_menu():
 
 
 # ==========================================
-# SMART PLANNER
+# EXAM SOS
+# ==========================================
+
+def exam_sos_menu():
+
+    return keyboard([
+        [
+            button(
+                "⏱ 30 دقيقة",
+                "ai_sos_time_30"
+            ),
+            button(
+                "⏱ ساعة",
+                "ai_sos_time_60"
+            )
+        ],
+        [
+            button(
+                "⏱ ساعتان",
+                "ai_sos_time_120"
+            ),
+            button(
+                "⏱ 3 ساعات",
+                "ai_sos_time_180"
+            )
+        ],
+        [
+            button(
+                "⚙️ مدة مخصصة",
+                "ai_sos_time_custom"
+            )
+        ],
+        *ai_back()
+    ])
+
+
+# ==========================================
+# STUDY PLANNER
 # ==========================================
 
 def planner_menu():
 
-    return K([
+    return keyboard([
         [
-            B(
-                "✨ إنشاء جدول ذكي",
-                callback_data="planner_create"
+            button(
+                "✨ إنشاء جدول تلقائي",
+                "st_plan_create"
             )
         ],
         [
-            B(
+            button(
                 "📅 خطة اليوم",
-                callback_data="planner_today"
+                "st_tasks_today_0"
             ),
-            B(
+            button(
                 "🗓 خطة الأسبوع",
-                callback_data="planner_week"
+                "st_tasks_week_0"
             )
         ],
         [
-            B(
+            button(
+                "📋 جميع المهام",
+                "st_tasks_all_0"
+            )
+        ],
+        [
+            button(
                 "➕ إضافة مهمة",
-                callback_data="planner_add"
+                "st_task_add"
             )
         ],
         [
-            B(
+            button(
                 "🔄 إعادة تنظيم الجدول",
-                callback_data="planner_rebuild"
+                "st_plan_rebuild"
             )
         ],
         [
-            B(
+            button(
                 "⚙️ إعدادات الدراسة",
-                callback_data="planner_settings"
+                "st_plan_settings"
             )
         ],
-        back_button()
+        *study_back()
     ])
+
+
+# ==========================================
+# FLASHCARDS
+# ==========================================
+
+def flashcards_menu(features=None):
+
+    rows = [
+        [
+            button(
+                "🚀 ابدأ المراجعة",
+                "st_cards_review"
+            )
+        ],
+        [
+            button(
+                "➕ إنشاء بطاقة",
+                "st_card_add"
+            )
+        ],
+        [
+            button(
+                "📚 جميع البطاقات",
+                "st_cards_all_0"
+            )
+        ]
+    ]
+
+    if ai_feature_enabled(
+        features,
+        "ai_flashcards"
+    ):
+
+        rows.append([
+            button(
+                "✨ إنشاء بطاقات ذكية",
+                "ai_flashcards"
+            )
+        ])
+
+    rows.extend(study_back())
+
+    return keyboard(rows)
 
 
 # ==========================================
@@ -520,34 +1368,34 @@ def planner_menu():
 
 def focus_menu():
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "⏱ 25 دقيقة",
-                callback_data="focus_25"
+                "focus_25"
             ),
-            B(
+            button(
                 "⏱ 50 دقيقة",
-                callback_data="focus_50"
+                "focus_50"
             )
         ],
         [
-            B(
+            button(
                 "⏱ 90 دقيقة",
-                callback_data="focus_90"
+                "focus_90"
             ),
-            B(
+            button(
                 "⚙️ مدة مخصصة",
-                callback_data="focus_custom"
+                "focus_custom"
             )
         ],
         [
-            B(
+            button(
                 "📊 سجل جلساتي",
-                callback_data="focus_history"
+                "focus_history"
             )
         ],
-        back_button()
+        *study_back()
     ])
 
 
@@ -565,82 +1413,89 @@ def admin_menu(tg_id):
         )
 
     text = (
-        "🛡 AZHAR ADMIN\n"
+        "🛡 AZHAR CONTROL CENTER\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
+
         "مرحباً بك في مركز التحكم.\n\n"
+
         "👑 الصلاحية: إدارة النظام\n\n"
-        "من هنا يمكنك إدارة المستخدمين "
-        "والإعلانات والذكاء الاصطناعي "
-        "ومتابعة حالة البوت.\n\n"
-        f"📱 الإصدار: {Config.APP_VERSION}\n\n"
-        "اختر العملية المطلوبة 👇"
+
+        f"📱 الإصدار: {VERSION}\n\n"
+
+        "اختر العملية المطلوبة."
     )
 
-    return text, K([
+    return text, keyboard([
         [
-            B(
-                "📢 إرسال رسالة عامة",
-                callback_data="admin_broadcast"
-            )
-        ],
-        [
-            B(
-                "📨 مراسلة طالب",
-                callback_data="admin_message"
+            button(
+                "👥 إدارة المستخدمين",
+                "admin_users"
             ),
-            B(
-                "👥 مراسلة مجموعة",
-                callback_data="admin_group"
+            button(
+                "🔎 البحث",
+                "admin_search"
             )
         ],
         [
-            B(
-                "👤 إدارة المستخدمين",
-                callback_data="admin_users"
+            button(
+                "🎧 مركز الدعم",
+                "asup_menu"
+            )
+        ],
+        [
+            button(
+                "📢 مركز المراسلات",
+                "admin_broadcast"
+            )
+        ],
+        [
+            button(
+                "🚫 إدارة الحظر",
+                "mod_ac_list_0"
+            )
+        ],
+        [
+            button(
+                "📊 الإحصائيات",
+                "admin_stats"
             ),
-            B(
-                "🔎 البحث عن طالب",
-                callback_data="admin_search"
+            button(
+                "📈 نشاط المستخدمين",
+                "admin_activity"
             )
         ],
         [
-            B(
-                "📊 إحصائيات البوت",
-                callback_data="admin_stats"
-            )
-        ],
-        [
-            B(
+            button(
                 "✨ إدارة الذكاء الاصطناعي",
-                callback_data="admin_ai"
+                "admin_ai"
             )
         ],
         [
-            B(
+            button(
                 "⚙️ إدارة الخصائص",
-                callback_data="admin_features"
+                "admin_features"
             )
         ],
         [
-            B(
+            button(
+                "📋 سجل المراسلات",
+                "admin_history"
+            )
+        ],
+        [
+            button(
                 "🛠 وضع الصيانة",
-                callback_data="admin_maintenance"
+                "admin_maintenance"
             ),
-            B(
+            button(
                 "⚡ حالة النظام",
-                callback_data="admin_status"
+                "admin_status"
             )
         ],
         [
-            B(
-                "📋 سجل الإعلانات",
-                callback_data="admin_history"
-            )
-        ],
-        [
-            B(
+            button(
                 "⚠️ سجل الأخطاء",
-                callback_data="admin_errors"
+                "admin_errors"
             )
         ],
         back_button()
@@ -648,7 +1503,108 @@ def admin_menu(tg_id):
 
 
 # ==========================================
-# ADMIN BROADCAST TYPES
+# ADMIN FEATURES
+# ==========================================
+
+FEATURE_LABELS = {
+    "grades": "📊 العلامات الجامعية",
+    "study": "📚 متابعة الدراسة",
+    "planner": "🗓 المخطط الدراسي",
+    "flashcards": "🧠 بطاقات المراجعة",
+    "analytics": "📈 الإحصائيات",
+    "focus": "⏱ جلسات التركيز",
+    "ai": "✨ الذكاء الاصطناعي",
+    "ai_chat": "💬 المحادثة الذكية",
+    "ai_pdf": "📄 تحليل PDF",
+    "ai_image": "📷 تحليل الصور",
+    "ai_voice": "🎙 المساعد الصوتي",
+    "ai_lecture": "📚 شرح المحاضرات",
+    "ai_summary": "📝 التلخيص",
+    "ai_translate": "🌐 الترجمة",
+    "ai_flashcards": "🧠 توليد البطاقات",
+    "ai_planner": "🗓 التخطيط بالذكاء الاصطناعي",
+    "smart_exam": "🎯 الاختبارات الذكية",
+    "exam_sos": "🚨 طوارئ الامتحان"
+}
+
+
+def admin_features_menu(
+    tg_id,
+    features,
+    page=0,
+    radar=True
+):
+
+    if not is_admin(tg_id):
+
+        return back_menu()
+
+    items = list(
+        FEATURE_LABELS.items()
+    )
+
+    page_size = 8
+
+    maximum = max(
+        0,
+        (len(items) - 1) // page_size
+    )
+
+    page = min(
+        max(0, int(page)),
+        maximum
+    )
+
+    start = page * page_size
+
+    rows = []
+
+    for key, label in items[
+        start:start + page_size
+    ]:
+
+        enabled = feature_enabled(
+            features,
+            key
+        )
+
+        icon = "🟢" if enabled else "🔴"
+
+        rows.append([
+            button(
+                f"{icon} {label}",
+                f"admin_feature_toggle_{key}"
+            )
+        ])
+
+    if page == 0:
+
+        rows.append([
+            button(
+                (
+                    "🟢 رادار مودل"
+                    if radar
+                    else "🔴 رادار مودل"
+                ),
+                "admin_radar_toggle"
+            )
+        ])
+
+    rows.extend(
+        pagination(
+            page,
+            maximum,
+            "admin_features_page_"
+        )
+    )
+
+    rows.extend(admin_back())
+
+    return keyboard(rows)
+
+
+# ==========================================
+# BROADCAST MENU
 # ==========================================
 
 def broadcast_menu(tg_id):
@@ -657,77 +1613,111 @@ def broadcast_menu(tg_id):
 
         return back_menu()
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "👥 جميع الطلاب",
-                callback_data="admin_send_all"
+                "bc_all"
             )
         ],
         [
-            B(
+            button(
+                "🟢 النشطون آخر 5 دقائق",
+                "bc_active5"
+            )
+        ],
+        [
+            button(
+                "🕒 النشطون آخر 24 ساعة",
+                "bc_active24"
+            )
+        ],
+        [
+            button(
                 "👤 طالب محدد",
-                callback_data="admin_send_one"
-            )
-        ],
-        [
-            B(
+                "bc_one"
+            ),
+            button(
                 "🎯 طلاب محددون",
-                callback_data="admin_send_selected"
+                "bc_selected"
             )
         ],
         [
-            B(
+            button(
                 "📚 طلاب مادة محددة",
-                callback_data="admin_send_course"
+                "bc_courses"
             )
         ],
         [
-            B(
-                "↩ لوحة التحكم",
-                callback_data="admin"
+            button(
+                "📋 سجل المراسلات",
+                "bc_history"
+            )
+        ],
+        [
+            button(
+                "↩ مركز التحكم",
+                "bc_admin"
             )
         ]
     ])
 
 
-# ==========================================
-# BROADCAST CONFIRMATION
-# ==========================================
-
-def broadcast_confirm_kb(tg_id):
+def broadcast_confirm_kb(
+    tg_id,
+    confirmation_key=None
+):
 
     if not is_admin(tg_id):
 
         return back_menu()
 
-    return K([
-        [
-            B(
+    rows = []
+
+    if confirmation_key:
+
+        rows.append([
+            button(
                 "✅ تأكيد الإرسال",
-                callback_data="admin_confirm_send"
+                f"bc_confirm_{confirmation_key}"
             )
-        ],
+        ])
+
+    else:
+
+        rows.append([
+            button(
+                "👁 مراجعة الرسالة",
+                "bc_preview"
+            )
+        ])
+
+    rows.extend([
         [
-            B(
+            button(
                 "✏️ تعديل الرسالة",
-                callback_data="admin_edit_message"
+                "bc_edit"
             )
         ],
         [
-            B(
-                "❌ إلغاء الإرسال",
-                callback_data="admin_cancel_send"
+            button(
+                "❌ إلغاء",
+                "bc_menu"
             )
         ]
     ])
+
+    return keyboard(rows)
 
 
 # ==========================================
 # USER MANAGEMENT
 # ==========================================
 
-def admin_user_menu(tg_id, target_id):
+def admin_user_menu(
+    tg_id,
+    target_id
+):
 
     if not is_admin(tg_id):
 
@@ -735,39 +1725,52 @@ def admin_user_menu(tg_id, target_id):
 
     target = int(target_id)
 
-    return K([
+    return keyboard([
         [
-            B(
+            button(
                 "📨 إرسال رسالة",
-                callback_data=f"admin_msg_{target}"
+                f"admin_msg_{target}"
             )
         ],
         [
-            B(
-                "📊 نشاط الطالب",
-                callback_data=f"admin_info_{target}"
+            button(
+                "📊 بيانات الطالب",
+                f"admin_info_{target}"
             )
         ],
         [
-            B(
+            button(
+                "🎧 طلبات الدعم",
+                f"admin_ac_tickets_{target}"
+            )
+        ],
+        [
+            button(
                 "🚫 حظر المستخدم",
-                callback_data=f"admin_block_{target}"
+                f"admin_block_{target}"
             ),
-            B(
+            button(
                 "✅ إلغاء الحظر",
-                callback_data=f"admin_unblock_{target}"
+                f"admin_unblock_{target}"
             )
         ],
         [
-            B(
+            button(
+                "🔓 فك الربط الإداري",
+                f"admin_ac_unlink_{target}"
+            )
+        ],
+        [
+            button(
                 "↩ إدارة المستخدمين",
-                callback_data="admin_users"
+                "admin_users"
             )
         ],
-        [
-            B(
-                "🛡 لوحة التحكم",
-                callback_data="admin"
-            )
-        ]
+        *admin_back()
     ])
+
+
+# ==========================================
+# AZHAR PLUS 2.1
+# END OF KEYBOARD ENGINE
+# ==========================================
